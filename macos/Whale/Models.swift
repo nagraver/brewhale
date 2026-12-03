@@ -14,8 +14,15 @@ struct Subscription: Decodable, Identifiable {
     let name: String
     let count: Int
     let nodes: [Server]
-    let interval: Int
+    let interval: UInt64
     let updated: Double
+}
+// Loaded only for explicit edit/copy actions; never part of a public snapshot.
+struct SubscriptionDetails: Codable {
+    let name: String
+    let url: String
+    let interval: UInt64
+    let revision: String
 }
 struct RouteRule: Decodable, Identifiable {
     var id: String { [kind, value, action].joined(separator: "\u{0}") }
@@ -94,6 +101,17 @@ enum Backend {
         let snapshot = try JSONDecoder().decode(Snapshot.self, from: data)
         guard snapshot.protocol == protocolVersion else { throw HelperFailure(text: "This helper version is incompatible. Rebuild or reinstall Whale.") }
         return snapshot
+    }
+    static func decodeSubscriptionDetails(_ data: Data) throws -> SubscriptionDetails {
+        do { return try JSONDecoder().decode(SubscriptionDetails.self, from: data) }
+        catch { throw HelperFailure(text: "Could not read subscription details. Update Whale and try again.") }
+    }
+    static func subscriptionDetails(named key: String) async throws -> SubscriptionDetails {
+        try decodeSubscriptionDetails(await run(["sub", "show", "--", key]))
+    }
+    static func subscriptionEditRequest(key: String, details: SubscriptionDetails) throws -> (arguments: [String], input: String) {
+        let data = try JSONEncoder().encode(details)
+        return (["sub", "edit", "--", key], String(decoding: data, as: UTF8.self))
     }
     static func validateController(_ data: Data) throws {
         let reply = try JSONDecoder().decode(ControllerStatus.self, from: data)
@@ -183,7 +201,7 @@ extension Backend {
             let pipe = Pipe()
             process.executableURL = helper
             var args = ["--home", home, "latency"]
-            if let subscription { args += ["--subscription", subscription] }
+            if let subscription { args += ["--subscription=\(subscription)"] }
             if let server { args += ["--server", server] }
             process.arguments = args
             process.standardOutput = pipe

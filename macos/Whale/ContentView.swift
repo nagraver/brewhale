@@ -30,6 +30,7 @@ struct ContentView: View {
     @EnvironmentObject var model: AppModel
     @ViewState<Page?> private var page = .connection
     @ViewState<EditorKind?> private var editor = nil
+    @ViewState<Subscription?> private var subscriptionEditor = nil
     @ViewState<PendingAction?> private var pending = nil
     @ViewState<String> private var search = ""
     @ViewState<Set<String>> private var collapsedSubscriptions = []
@@ -68,6 +69,9 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .sheet(item: $editor) { kind in EditorSheet(kind: kind, snapshot: model.snapshot).environmentObject(model) }
+        .sheet(item: $subscriptionEditor) { subscription in
+            SubscriptionEditorSheet(subscriptionKey: subscription.commandName).environmentObject(model)
+        }
         .sheet(isPresented: Binding(get: { model.details != nil }, set: { if !$0 { model.details = nil } })) {
             VStack(alignment: .leading, spacing: 16) {
                 Text("Details").font(.title2.bold())
@@ -185,36 +189,57 @@ struct ContentView: View {
                                         if let skipped = sub.skipped, skipped > 0 {
                                             Text("\(skipped) unsupported servers skipped").font(.caption).foregroundStyle(.orange)
                                         }
-                                        Text("\(sub.nodes.count) servers · updated \(Date(timeIntervalSince1970: sub.updated).formatted(date: .abbreviated, time: .shortened))")
-                                            .font(.caption).foregroundStyle(.secondary)
+                                        if model.copiedSubscription == sub.commandName {
+                                            Label("Link copied", systemImage: "checkmark").font(.caption).foregroundStyle(.green)
+                                        } else {
+                                            Text("\(sub.nodes.count) servers · updated \(Date(timeIntervalSince1970: sub.updated).formatted(date: .abbreviated, time: .shortened))")
+                                                .font(.caption).foregroundStyle(.secondary)
+                                        }
                                     }
                                     Spacer(minLength: 0)
                                 }.padding(.vertical, 8).contentShape(Rectangle())
                             }.buttonStyle(.plain)
                             .accessibilityLabel("\(expanded ? "Collapse" : "Expand") \(sub.name)")
                             Button("Ping") { model.ping(subscription: sub.commandName) }.disabled(model.pinging || model.busy != nil || sub.nodes.isEmpty)
-                            Button("Update") { model.perform("Updating subscription…", ["sub", "update", sub.commandName]) }.disabled(model.busy != nil)
-                            Button(role: .destructive) {
-                                pending = PendingAction(title: "Remove subscription", message: "Remove \(sub.name) and its servers?", arguments: ["sub", "remove", sub.commandName])
-                            } label: { Image(systemName: "trash") }.disabled(model.busy != nil)
+                            Button("Update") { model.perform("Updating subscription…", ["sub", "update", "--", sub.commandName]) }.disabled(model.busy != nil)
+                            Menu {
+                                Button("Edit subscription…") { subscriptionEditor = sub }
+                                Button("Copy link") { model.copySubscriptionLink(sub.commandName) }
+                                Divider()
+                                Button("Remove subscription", role: .destructive) {
+                                    pending = PendingAction(title: "Remove subscription", message: "Remove \(sub.name) and its servers?", arguments: ["sub", "remove", "--", sub.commandName])
+                                }
+                            } label: { Image(systemName: "ellipsis").frame(width: 24) }
+                            .menuStyle(.borderlessButton).fixedSize()
+                            .help("Manage subscription").accessibilityLabel("Manage \(sub.name)")
+                            .disabled(model.busy != nil)
 
                         }
                         if expanded {
                         VStack(spacing: 0) {
                             ForEach(matches) { node in
+                                let selected = s.selected == node.id
+                                let latency = model.latency[node.id] ?? (model.pendingPingIDs.contains(node.id) ? "…" : "—")
                                 Divider()
                                 HStack(spacing: 12) {
-                                    Image(systemName: s.selected == node.id ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(s.selected == node.id ? Color.green : Color.secondary)
-                                    Text(node.name).frame(maxWidth: .infinity, alignment: .leading)
-                                    Text(node.protocol).foregroundStyle(.secondary).frame(width: 55)
-                                    Text(model.latency[node.id] ?? (model.pendingPingIDs.contains(node.id) ? "…" : "—"))
-                                        .monospacedDigit().frame(width: 90, alignment: .trailing)
+                                    Button {
+                                        if !selected { model.perform("Selecting server…", ["use", node.id]) }
+                                    } label: {
+                                        Text(selected ? "Selected" : "Select").frame(width: 100, height: 28)
+                                    }
+                                    .buttonStyle(ServerSelectionButtonStyle(selected: selected))
+                                    .disabled(model.busy != nil)
+                                    .accessibilityLabel("\(selected ? "Selected" : "Select") \(node.name)")
+                                    .accessibilityAddTraits(selected ? .isSelected : [])
+                                    Text(node.name).lineLimit(1).truncationMode(.tail)
+                                        .frame(minWidth: 72, maxWidth: .infinity, alignment: .leading).help(node.name)
+                                    Text(node.protocol).foregroundStyle(.secondary).lineLimit(1)
+                                        .frame(width: 116, alignment: .leading)
+                                    Text(latency).lineLimit(1).truncationMode(.tail)
+                                        .monospacedDigit().frame(width: 90, alignment: .trailing).help(latency)
                                     Button("Ping") { model.ping(subscription: sub.commandName, server: node.id) }
-                                        .disabled(model.pinging || model.busy != nil)
-                                    Button(s.selected == node.id ? "Selected" : "Select") { model.perform("Selecting server…", ["use", node.id]) }
-                                        .disabled(model.busy != nil || s.selected == node.id).frame(width: 75)
-                                }.padding(.vertical, 10)
+                                        .disabled(model.pinging || model.busy != nil).frame(width: 60)
+                                }.frame(height: 48)
                             }
                             if matches.isEmpty { Text("No servers in this subscription.").foregroundStyle(.secondary).padding() }
                         }.padding(.top, 10)
@@ -305,5 +330,18 @@ struct ContentView: View {
                 }
             }
         }
+    }
+}
+
+private struct ServerSelectionButtonStyle: ButtonStyle {
+    let selected: Bool
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.callout.weight(.medium))
+            .foregroundStyle(selected ? Color.white : Color.primary.opacity(isEnabled ? 1 : 0.45))
+            .background(selected ? Color.green : Color.primary.opacity(isEnabled ? 0.08 : 0.04), in: RoundedRectangle(cornerRadius: 6))
+            .opacity(configuration.isPressed && !selected ? 0.7 : 1)
     }
 }

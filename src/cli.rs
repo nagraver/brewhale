@@ -76,7 +76,9 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use clap::{Args, CommandFactory, Parser, Subcommand};
+use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -182,6 +184,12 @@ enum HelperCommand {
 #[derive(Subcommand)]
 enum SubscriptionCommand {
     List,
+    Show {
+        name: String,
+    },
+    Edit {
+        name: String,
+    },
     Add {
         name: Option<String>,
         #[arg(long)]
@@ -452,6 +460,146 @@ fn valid_name(name: &str) -> Result<()> {
     }
     Ok(())
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubscriptionEdit {
+    name: String,
+    url: String,
+    interval: u64,
+    revision: String,
+}
+
+fn subscription_revision(name: &str, subscription: &Subscription) -> Result<String> {
+    // Include metadata only: automatic refresh must not invalidate an open form.
+    let bytes = serde_json::to_vec(&(name, &subscription.url, subscription.interval))?;
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
+
+fn subscription_details(state: &State, name: &str) -> Result<Value> {
+    let subscription = state
+        .subscriptions
+        .get(name)
+        .context("Unknown subscription")?;
+    Ok(json!({
+        "name": name,
+        "url": subscription.url,
+        "interval": subscription.interval,
+        "revision": subscription_revision(name, subscription)?
+    }))
+}
+
+fn read_subscription_edit(input: impl Read) -> Result<SubscriptionEdit> {
+    let mut bytes = Vec::new();
+    input
+        .take(32_769)
+        .read_to_end(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("Could not read subscription editor data"))?;
+    if bytes.len() > 32_768 {
+        bail!("Subscription editor data is too large");
+    }
+    // JSON parser diagnostics can quote field values. Keep the error private.
+    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("Invalid subscription editor data"))
+}
+
+fn subscription_edit_url(raw: &str) -> Result<url::Url> {
+    if raw.len() > 16_384 || raw.trim() != raw || raw.chars().any(char::is_control) {
+        bail!("Subscription URL must use HTTPS without userinfo or fragments");
+    }
+    let url =
+        url::Url::parse(raw).map_err(|_| anyhow::anyhow!("Subscription URL must use HTTPS"))?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("Subscription URL must use HTTPS without userinfo or fragments");
+    }
+    Ok(url)
+}
+
+fn subscription_edit_candidate(
+    before: &State,
+    key: &str,
+    edit: &SubscriptionEdit,
+    mut fetch: impl FnMut(&str, u64) -> Result<Subscription>,
+) -> Result<State> {
+    let (position, _, old) = before
+        .subscriptions
+        .get_full(key)
+        .context("Unknown subscription")?;
+    if edit.revision.len() != 64
+        || !edit
+            .revision
+            .bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
+        || edit.revision != subscription_revision(key, old)?
+    {
+        bail!("Subscription changed; reopen the editor and try again");
+    }
+    valid_name(&edit.name)?;
+    if edit.interval < 60 {
+        bail!("Minimum interval is 60 seconds");
+    }
+    let address = subscription_edit_url(&edit.url)?;
+    for (name, subscription) in &before.subscriptions {
+        if name == key {
+            continue;
+        }
+        if name == &edit.name {
+            bail!("Subscription name already exists");
+        }
+        if edit.url != old.url
+            && url::Url::parse(&subscription.url).is_ok_and(|existing| existing == address)
+        {
+            bail!("Subscription URL already exists");
+        }
+    }
+    let mut replacement = if edit.url == old.url {
+        old.clone()
+    } else {
+        let mut fetched = fetch(&edit.url, edit.interval).map_err(|_| {
+            anyhow::anyhow!("Could not load the new subscription; previous settings preserved")
+        })?;
+        if fetched.nodes.is_empty() {
+            bail!("New subscription contains no supported servers; previous settings preserved");
+        }
+        fetched.extra = old.extra.clone();
+        fetched
+    };
+    replacement.url = edit.url.clone();
+    replacement.interval = edit.interval;
+    let mut candidate = before.clone();
+    candidate.subscriptions.shift_remove(key);
+    candidate
+        .subscriptions
+        .shift_insert(position, edit.name.clone(), replacement);
+    if candidate.selected != "auto"
+        && !candidate
+            .nodes()
+            .iter()
+            .any(|node| node.id == candidate.selected)
+    {
+        bail!(
+            "The new subscription does not contain the selected server; choose Automatic or another server before editing"
+        );
+    }
+    Ok(candidate)
+}
+
+fn edit_subscription(
+    store: &Store,
+    core: Option<&Path>,
+    key: &str,
+    edit: &SubscriptionEdit,
+    fetch: impl FnMut(&str, u64) -> Result<Subscription>,
+) -> Result<()> {
+    let before = store.read()?;
+    let candidate = subscription_edit_candidate(&before, key, edit, fetch)?;
+    commit(store, core, before, candidate)
+}
+
 fn validate_dns(key: &str, value: &str) -> Result<()> {
     if key == "strategy" {
         if !matches!(value, "UseIP" | "UseIPv4" | "UseIPv6") {
@@ -540,6 +688,13 @@ fn run_operation(store: &Store, core: Option<&Path>, command: HelperCommand) -> 
                 return output(
                     &snapshot::from_state(&store.home, &before, json!({"state":"off"}))["subscriptions"],
                 );
+            }
+            SubscriptionCommand::Show { name } => {
+                return output(&subscription_details(&before, &name)?);
+            }
+            SubscriptionCommand::Edit { name } => {
+                let edit = read_subscription_edit(io::stdin().lock())?;
+                return edit_subscription(store, core, &name, &edit, sources::fetch_subscription);
             }
             SubscriptionCommand::Add {
                 name,
@@ -755,4 +910,294 @@ fn run_operation(store: &Store, core: Option<&Path>, command: HelperCommand) -> 
         _ => unreachable!("early command dispatch"),
     }
     commit(store, core, before, candidate)
+}
+
+#[cfg(test)]
+mod subscription_edit_tests {
+    use super::*;
+
+    const URL: &str = "https://example.invalid/private-token?credential=fixture-secret";
+
+    fn state() -> State {
+        let mut state = State::default();
+        for (name, url) in [
+            ("Before", "https://before.invalid/list"),
+            ("Main", URL),
+            ("After", "https://after.invalid/list"),
+        ] {
+            state.subscriptions.insert(
+                name.into(),
+                Subscription {
+                    url: url.into(),
+                    interval: 43200,
+                    updated: 1.0,
+                    title: "Original provider title".into(),
+                    nodes: vec![
+                        crate::profiles::parse_uri("trojan://test@example.invalid:443#Original")
+                            .unwrap(),
+                    ],
+                    extra: serde_json::from_value(json!({"extension":{"keep":true}})).unwrap(),
+                    ..Default::default()
+                },
+            );
+        }
+        state
+    }
+
+    fn request(state: &State) -> SubscriptionEdit {
+        serde_json::from_value(subscription_details(state, "Main").unwrap()).unwrap()
+    }
+
+    #[test]
+    fn subscription_metadata_edit_preserves_refreshed_cache_order_and_unknown_fields() {
+        let mut before = state();
+        let mut edit = request(&before);
+        edit.name = "Renamed".into();
+        edit.interval = u64::MAX;
+        let refreshed = before.subscriptions.get_mut("Main").unwrap();
+        refreshed.updated = 99.0;
+        refreshed.title = "Refreshed title".into();
+        refreshed.skipped = 3;
+        refreshed.nodes[0].name = "Refreshed server name".into();
+        refreshed.extra.insert("new_extension".into(), json!(true));
+        let mut expected = refreshed.clone();
+        expected.interval = u64::MAX;
+        let candidate = subscription_edit_candidate(&before, "Main", &edit, |_, _| {
+            panic!("metadata edits must not fetch")
+        })
+        .unwrap();
+        assert_eq!(
+            candidate
+                .subscriptions
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["Before", "Renamed", "After"]
+        );
+        assert_eq!(candidate.subscriptions["Renamed"], expected);
+        assert!(before.subscriptions.contains_key("Main"));
+        assert_ne!(
+            subscription_revision("Renamed", &expected).unwrap(),
+            edit.revision
+        );
+    }
+
+    #[test]
+    fn subscription_url_edit_fetches_once_and_preserves_extensions() {
+        let before = state();
+        let mut edit = request(&before);
+        edit.url = "https://new.invalid/private-new-token".into();
+        edit.interval = 60;
+        let replacement =
+            crate::profiles::parse_uri("trojan://new@example.invalid:443#New").unwrap();
+        let mut calls = 0;
+        let candidate = subscription_edit_candidate(&before, "Main", &edit, |address, interval| {
+            calls += 1;
+            assert_eq!(address, edit.url);
+            assert_eq!(interval, 60);
+            Ok(Subscription {
+                url: address.into(),
+                interval,
+                updated: 100.0,
+                title: "New title".into(),
+                nodes: vec![replacement.clone()],
+                skipped: 2,
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        let sub = &candidate.subscriptions["Main"];
+        assert_eq!(sub.nodes, [replacement]);
+        assert_eq!(sub.url, edit.url);
+        assert_eq!(sub.title, "New title");
+        assert_eq!(sub.updated, 100.0);
+        assert_eq!(sub.skipped, 2);
+        assert_eq!(sub.extra, before.subscriptions["Main"].extra);
+    }
+
+    #[test]
+    fn subscription_metadata_edit_allows_preexisting_equivalent_urls() {
+        let mut before = state();
+        before.subscriptions["After"].url =
+            "https://EXAMPLE.invalid:443/private-token?credential=fixture-secret".into();
+        let mut edit = request(&before);
+        edit.name = "Renamed".into();
+        edit.interval = 60;
+        let candidate = subscription_edit_candidate(&before, "Main", &edit, |_, _| {
+            panic!("metadata edits must not fetch")
+        })
+        .unwrap();
+        assert_eq!(candidate.subscriptions["Renamed"].interval, 60);
+    }
+
+    #[test]
+    fn subscription_edit_rejects_stale_duplicate_and_invalid_metadata_before_fetch() {
+        let before = state();
+        for mutation in [
+            "empty_name",
+            "control_name",
+            "long_name",
+            "interval",
+            "http",
+            "userinfo",
+            "fragment",
+            "long_url",
+            "duplicate_name",
+            "duplicate_url",
+            "stale",
+        ] {
+            let mut edit = request(&before);
+            match mutation {
+                "empty_name" => edit.name = " ".into(),
+                "control_name" => edit.name = "bad\nname".into(),
+                "long_name" => edit.name = "n".repeat(513),
+                "interval" => edit.interval = 59,
+                "http" => edit.url = "http://example.invalid/private-token".into(),
+                "userinfo" => edit.url = "https://user:fixture-secret@example.invalid/list".into(),
+                "fragment" => edit.url = "https://example.invalid/list#private-token".into(),
+                "long_url" => edit.url = format!("https://example.invalid/{}", "s".repeat(16_384)),
+                "duplicate_name" => edit.name = "After".into(),
+                "duplicate_url" => edit.url = "https://AFTER.invalid:443/list".into(),
+                "stale" => edit.revision = "0".repeat(64),
+                _ => unreachable!(),
+            }
+            let error = subscription_edit_candidate(&before, "Main", &edit, |_, _| {
+                panic!("invalid edit must not fetch")
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(
+                !error.contains("private-token") && !error.contains("fixture-secret"),
+                "{error}"
+            );
+        }
+        let edit = request(&before);
+        for field in ["url", "interval"] {
+            let mut changed = before.clone();
+            if field == "url" {
+                changed.subscriptions["Main"].url = "https://changed.invalid/list".into();
+            } else {
+                changed.subscriptions["Main"].interval += 1;
+            }
+            assert!(
+                subscription_edit_candidate(&changed, "Main", &edit, |_, _| panic!(
+                    "stale form must not fetch"
+                ))
+                .unwrap_err()
+                .to_string()
+                .contains("reopen")
+            );
+        }
+    }
+
+    #[test]
+    fn subscription_editor_json_is_bounded_strict_and_secret_safe() {
+        for input in [
+            b"not-json-private-token".to_vec(),
+            br#"{"name":"Main","url":"https://example.invalid/private-token","interval":"fixture-secret","revision":"x"}"#.to_vec(),
+            br#"{"name":"Main","name":"Duplicate","url":"x","interval":60,"revision":"x"}"#.to_vec(),
+            br#"{"name":"Main","url":"x","interval":60,"revision":"x","private-token":true}"#.to_vec(),
+            br#"{"name":"Main","url":"x","interval":-1,"revision":"x"}"#.to_vec(),
+            br#"{"name":"Main","url":"x","interval":18446744073709551616,"revision":"x"}"#.to_vec(),
+            vec![b'x'; 32_769],
+        ] {
+            let error = read_subscription_edit(input.as_slice()).err().expect("invalid editor payload accepted").to_string();
+            assert!(!error.contains("private-token") && !error.contains("fixture-secret"));
+        }
+    }
+
+    #[test]
+    fn subscription_edit_transaction_rolls_back_fetch_invalid_nodes_and_missing_selection() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(directory.path()).unwrap();
+        let mut before = state();
+        // Make Main the only owner of the manually selected node.
+        before.subscriptions["Before"].nodes.clear();
+        before.subscriptions["After"].nodes.clear();
+        before.selected = before.subscriptions["Main"].nodes[0].id.clone();
+        store.write(&before).unwrap();
+        let original = std::fs::read(store.home.join("state.json")).unwrap();
+        let mut edit = request(&before);
+        edit.url = "https://new.invalid/private-token".into();
+        let failure = edit_subscription(&store, None, "Main", &edit, |_, _| {
+            bail!("https://new.invalid/private-token fixture-secret")
+        });
+        assert!(failure.is_err());
+        assert!(!failure.unwrap_err().to_string().contains("private-token"));
+        assert_eq!(
+            std::fs::read(store.home.join("state.json")).unwrap(),
+            original
+        );
+        let replacement =
+            crate::profiles::parse_uri("trojan://new@example.invalid:443#New").unwrap();
+        let error = edit_subscription(&store, None, "Main", &edit, |_, _| {
+            Ok(Subscription {
+                nodes: vec![replacement.clone()],
+                ..Default::default()
+            })
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("selected server"));
+        assert_eq!(
+            std::fs::read(store.home.join("state.json")).unwrap(),
+            original
+        );
+        let error = edit_subscription(&store, None, "Main", &edit, |_, _| {
+            let mut invalid = before.subscriptions["Main"].clone();
+            invalid.nodes[0].outbound["password"] = json!(null);
+            Ok(invalid)
+        })
+        .unwrap_err();
+        assert!(!error.to_string().contains("private-token"));
+        assert_eq!(
+            std::fs::read(store.home.join("state.json")).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn subscription_url_edit_validates_and_commits_the_injected_download() {
+        let core = Path::new(env!("CARGO_MANIFEST_DIR")).join(".tools/xray");
+        if !core.is_file() {
+            eprintln!("Pinned Xray absent; subscription commit validation needs bundled engine");
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(directory.path()).unwrap();
+        let before = state();
+        store.write(&before).unwrap();
+        let mut edit = request(&before);
+        edit.name = "Renamed".into();
+        edit.url = "https://new.invalid/private-token".into();
+        let replacement =
+            crate::profiles::parse_uri("trojan://new@example.invalid:443#Downloaded").unwrap();
+        edit_subscription(&store, Some(&core), "Main", &edit, |address, interval| {
+            Ok(Subscription {
+                url: address.into(),
+                interval,
+                updated: 999.0,
+                title: "Downloaded title".into(),
+                nodes: vec![replacement.clone()],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        let saved = store.read().unwrap();
+        assert_eq!(
+            saved
+                .subscriptions
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["Before", "Renamed", "After"]
+        );
+        assert_eq!(saved.subscriptions["Renamed"].nodes, [replacement]);
+        assert_eq!(saved.subscriptions["Renamed"].url, edit.url);
+        assert_eq!(
+            saved.subscriptions["Renamed"].extra,
+            before.subscriptions["Main"].extra
+        );
+    }
 }

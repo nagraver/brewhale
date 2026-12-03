@@ -14,7 +14,9 @@ final class AppModel: ObservableObject {
     @Published var latency: [String: String] = [:]
     @Published var pinging = false
     @Published var pendingPingIDs: Set<String> = []
+    @Published var copiedSubscription: String?
     private var pingTask: Task<Void, Never>?
+    private var copyFeedbackTask: Task<Void, Never>?
     private var pingGeneration = UUID()
     private var refreshing = false
 
@@ -55,6 +57,32 @@ final class AppModel: ObservableObject {
     }
     func tunnel(_ action: String) {
         perform(action == "down" ? "Disconnecting VPN…" : "Connecting VPN…", ["_tun", action], admin: true)
+    }
+    func editSubscription(_ key: String, details: SubscriptionDetails) async throws {
+        let request = try Backend.subscriptionEditRequest(key: key, details: details)
+        try await execute("Saving subscription…", request.arguments, input: request.input)
+    }
+    func copySubscriptionLink(_ key: String) {
+        guard busy == nil else { return }
+        busy = "Copying subscription link…"
+        copyFeedbackTask?.cancel()
+        copiedSubscription = nil
+        Task {
+            defer { busy = nil }
+            do {
+                let subscription = try await Backend.subscriptionDetails(named: key)
+                let pasteboard = NSPasteboard.general
+                pasteboard.clearContents()
+                guard pasteboard.setString(subscription.url, forType: .string) else {
+                    throw HelperFailure(text: "Could not copy the subscription link. Try again.")
+                }
+                copiedSubscription = key
+                copyFeedbackTask = Task {
+                    do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
+                    copiedSubscription = nil
+                }
+            } catch { self.error = error.localizedDescription }
+        }
     }
     func stopPing() {
         pingGeneration = UUID()

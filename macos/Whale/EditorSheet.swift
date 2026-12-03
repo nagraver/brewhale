@@ -92,10 +92,9 @@ struct EditorSheet: View {
         var input: String? = nil
         switch kind {
         case .subscription:
-            arguments = ["sub", "add"]
+            arguments = ["sub", "add", "--interval", interval]
             let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedName.isEmpty { arguments.append(trimmedName) }
-            arguments += ["--interval", interval]
+            if !trimmedName.isEmpty { arguments += ["--", trimmedName] }
             input = value + "\n"
         case .rule: arguments = ["rule", "add", ruleType, value, route]
         case .preset: arguments = ["preset", "add", name.trimmingCharacters(in: .whitespacesAndNewlines), value, "--interval", interval]
