@@ -14,7 +14,7 @@ test:
 	$(CARGO) clippy --all-targets --locked -- -D warnings
 
 integration:
-	WHALE_TEST_CORE="$(CURDIR)/.tools/xray" $(CARGO) test --locked --test xray_contract
+	WHALE_TEST_CORE="$(CURDIR)/.tools/xray" $(CARGO) test --locked --test xray_contract --test automatic_selection
 
 clean:
 	$(CARGO) clean

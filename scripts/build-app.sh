@@ -36,6 +36,8 @@ cp dist/whale "$app/Contents/Helpers/whale"
 cp "$core" "$app/Contents/MacOS/xray"
 sh scripts/build-icon.sh
 cp dist/Whale.icns "$app/Contents/Resources/AppIcon.icns"
+# Remove the old resource name so rebuilt bundles cannot retain a stale icon.
+rm -f "$app/Contents/Resources/Whale.icns"
 chmod 755 "$app/Contents/MacOS/"*
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

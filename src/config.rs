@@ -429,7 +429,7 @@ pub fn generate(state: &State, mode: &str, port: u16) -> Result<Value> {
     });
     if state.selected == "auto" {
         config["routing"]["balancers"] = json!([{"tag":"auto","selector":tags,"fallbackTag":tags[0],"strategy":{"type":"leastPing"}}]);
-        config["observatory"] = json!({"subjectSelector":tags,"probeURL":state.test_url,"probeInterval":"5m","enableConcurrency":true});
+        config["observatory"] = json!({"subjectSelector":tags,"probeURL":state.test_url,"probeInterval":"1m","enableConcurrency":true});
     }
     Ok(config)
 }
@@ -448,7 +448,10 @@ mod tests {
 
     #[test]
     fn domain_compiler_preserves_complete_legacy_config_and_order() {
-        let (f, s) = fixture();
+        let (mut f, s) = fixture();
+        // Keep the historical Go fixture intact; only the refresh cadence changed.
+        f["proxy"]["observatory"]["probeInterval"] = json!("1m");
+        f["tun"]["observatory"]["probeInterval"] = json!("1m");
         assert_eq!(generate(&s, "proxy", 2080).unwrap(), f["proxy"]);
         assert_eq!(generate(&s, "tun", 2180).unwrap(), f["tun"]);
     }

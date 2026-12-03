@@ -503,6 +503,7 @@ struct Xray {
     test_url: String,
     cancel: Arc<AtomicBool>,
     tun: bool,
+    wait_for_selection: bool,
     probe_urls: Vec<(Value, String)>,
 }
 impl Xray {
@@ -524,6 +525,7 @@ impl Xray {
             test_url: test_url.into(),
             cancel,
             tun,
+            wait_for_selection: false,
             probe_urls: Vec::new(),
         }
     }
@@ -594,6 +596,7 @@ impl Engine for Xray {
             bail!("Readiness URL must use HTTPS")
         }
         let deadline = Instant::now() + Duration::from_secs(20);
+        let mut waiting = self.wait_for_selection;
         while Instant::now() < deadline && !self.cancel.load(Ordering::Relaxed) {
             let child = self
                 .child
@@ -601,6 +604,19 @@ impl Engine for Xray {
                 .context("Network engine is not running")?;
             if child.exited()? {
                 bail!(child.safe_diagnostic())
+            }
+            // A request sent before the first measurement can get stuck on an
+            // untested fallback, even after a working server has been found.
+            // Wait only for the first result, within the same readiness budget.
+            if waiting {
+                waiting = balancer_target(&self.core, &self.directory)
+                    .ok()
+                    .flatten()
+                    .is_none();
+                if waiting {
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
             }
             if let Ok(response) = client.get(url.clone()).send()
                 && response.status().is_success()
@@ -797,47 +813,92 @@ fn resolve_nodes(state: &State, mut resolve: impl FnMut(&str) -> Result<String>)
     Ok(resolved)
 }
 fn resolve_candidate(state: &State) -> Result<State> {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let mut cache = std::collections::HashMap::<String, String>::new();
-    let mut resolve = |host: &str| {
-        if let Some(value) = cache.get(host) {
-            return Ok(value.clone());
+    resolve_candidate_with(
+        state,
+        8,
+        Duration::from_secs(15),
+        Instant::now,
+        |host, timeout| {
+            let result = command_output(
+                Command::new("/usr/bin/dscacheutil").args(["-q", "host", "-a", "name", host]),
+                timeout,
+                16384,
+            )?;
+            let text = String::from_utf8_lossy(&result.stdout);
+            text.lines()
+                .filter_map(|line| line.split_once(':'))
+                .filter(|(key, _)| matches!(*key, "ip_address" | "ipv6_address"))
+                .filter_map(|(_, value)| value.trim().parse::<IpAddr>().ok())
+                .min_by_key(|ip| usize::from(ip.is_ipv6()))
+                .map(|address| address.to_string())
+                .context("Server lookup failed")
+        },
+    )
+}
+
+fn resolve_candidate_with(
+    state: &State,
+    workers: usize,
+    budget: Duration,
+    now: impl Fn() -> Instant + Sync,
+    resolve: impl Fn(&str, Duration) -> Result<String> + Sync,
+) -> Result<State> {
+    let started = now();
+    let mut candidate = state.clone();
+    if candidate.selected != "auto" {
+        // Every proxy routing rule targets this one node in manual mode; the
+        // compiler creates an observatory only for auto. Keep unrelated DNS
+        // failures off the connection path without changing the saved profile.
+        for subscription in candidate.subscriptions.values_mut() {
+            subscription
+                .nodes
+                .retain(|node| node.id == candidate.selected);
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            bail!("Server resolution deadline reached")
-        }
-        let result = command_output(
-            Command::new("/usr/bin/dscacheutil").args(["-q", "host", "-a", "name", host]),
-            remaining.min(Duration::from_secs(3)),
-            16384,
-        )?;
-        let text = String::from_utf8_lossy(&result.stdout);
-        let address = text
-            .lines()
-            .filter_map(|line| line.split_once(':'))
-            .filter(|(key, _)| matches!(*key, "ip_address" | "ipv6_address"))
-            .filter_map(|(_, value)| value.trim().parse::<IpAddr>().ok())
-            .min_by_key(|ip| usize::from(ip.is_ipv6()))
-            .context("Server lookup failed")?
-            .to_string();
-        cache.insert(host.into(), address.clone());
-        Ok(address)
-    };
-    // Resolve an explicitly selected server before unrelated failed DNS entries
-    // consume the overall lookup budget. The normal pass then uses its cache.
-    if state.selected != "auto"
-        && let Some(node) = state
-            .nodes()
-            .into_iter()
-            .find(|node| node.id == state.selected)
-        && let Some(host) = node.outbound["server"]
-            .as_str()
-            .filter(|host| host.parse::<IpAddr>().is_err())
-    {
-        resolve(host)?;
     }
-    resolve_nodes(state, resolve)
+    let mut hosts = Vec::new();
+    let mut indices = std::collections::HashMap::new();
+    for subscription in candidate.subscriptions.values() {
+        for node in &subscription.nodes {
+            if let Some(host) = node.outbound["server"].as_str()
+                && host.parse::<IpAddr>().is_err()
+                && !indices.contains_key(host)
+            {
+                indices.insert(host.to_owned(), hosts.len());
+                hosts.push(host.to_owned());
+            }
+        }
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let answers = Mutex::new(vec![None; hosts.len()]);
+    thread::scope(|scope| {
+        for _ in 0..workers.clamp(1, 8).min(hosts.len()) {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(host) = hosts.get(index) else { break };
+                    let remaining = budget.saturating_sub(now().saturating_duration_since(started));
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let answer = resolve(host, remaining.min(Duration::from_secs(3))).ok();
+                    if now().saturating_duration_since(started) <= budget {
+                        answers.lock().expect("DNS results lock poisoned")[index] = answer;
+                    }
+                }
+            });
+        }
+    });
+    let answers = answers.into_inner().expect("DNS results lock poisoned");
+    // Both successes and failures are shared by every node using the hostname.
+    // Rebuild in profile order so concurrent completion cannot change fallback
+    // ordering or node identities. Existing transport-authority pinning stays in
+    // resolve_nodes, including for duplicate hosts with different transports.
+    resolve_nodes(&candidate, |host| {
+        indices
+            .get(host)
+            .and_then(|index| answers[*index].clone())
+            .context("Server lookup failed")
+    })
 }
 
 fn candidate(core: &Path, profile: &Path, runtime: &Path, state: &State) -> Result<(State, Value)> {
@@ -852,7 +913,12 @@ fn candidate(core: &Path, profile: &Path, runtime: &Path, state: &State) -> Resu
     Ok((resolved, config))
 }
 
-fn preflight(core: &Path, runtime: &Path, state: &State, cancel: Arc<AtomicBool>) -> Result<()> {
+fn preflight(
+    core: &Path,
+    runtime: &Path,
+    state: &State,
+    cancel: Arc<AtomicBool>,
+) -> Result<Option<String>> {
     let directory = tempfile::Builder::new()
         .prefix("probe-")
         .tempdir_in(runtime)?;
@@ -867,6 +933,7 @@ fn preflight(core: &Path, runtime: &Path, state: &State, cancel: Arc<AtomicBool>
     probe_state.presets.clear();
     probe_state.default_route = "proxy".into();
     let mut config = crate::config::generate(&probe_state, "proxy", port)?;
+    config["api"] = json!({"tag":"whale-api","listen":directory.path().join("api.sock"),"services":["RoutingService"]});
     if let Some(inbounds) = config["inbounds"].as_array_mut() {
         inbounds.truncate(1);
     }
@@ -905,38 +972,79 @@ fn preflight(core: &Path, runtime: &Path, state: &State, cancel: Arc<AtomicBool>
         cancel,
         false,
     );
+    engine.wait_for_selection = state.selected == "auto";
     engine.start(&config)?;
-    let result = engine.ready();
+    let result = engine.ready().map(|()| {
+        if state.selected == "auto" {
+            balancer_target(core, directory.path()).ok().flatten()
+        } else {
+            None
+        }
+    });
     let stop = engine.stop();
-    result.and(stop)
+    let target = result?;
+    stop?;
+    Ok(target)
+}
+
+fn balancer_target(core: &Path, runtime: &Path) -> Result<Option<String>> {
+    let result = command_output(
+        Command::new(core)
+            .args(["api", "bi"])
+            .arg(format!(
+                "--server=unix://{}",
+                runtime.join("api.sock").display()
+            ))
+            .args(["--timeout=1", "--json", "auto"]),
+        Duration::from_secs(2),
+        65536,
+    )?;
+    if !result.success {
+        bail!("Automatic selection is not available yet")
+    }
+    let body: Value = serde_json::from_slice(&result.stdout)?;
+    let balancer = &body["balancer"];
+    Ok([
+        &balancer["override"]["target"],
+        &balancer["principleTarget"]["tag"][0],
+        &balancer["principle_target"]["tag"][0],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .find(|tag| !tag.is_empty())
+    .map(str::to_owned))
+}
+
+fn auto_fallback(config: &Value) -> Option<&str> {
+    let balancer = &config["routing"]["balancers"][0];
+    (balancer["tag"] == "auto")
+        .then(|| balancer["fallbackTag"].as_str())
+        .flatten()
+}
+
+/// Carry a measured server across engine startup without pinning the balancer.
+/// Only tags belonging to this configuration's auto group may be reused.
+fn seed_auto_fallback(config: &mut Value, tag: Option<&str>) {
+    let Some(tag) = tag else { return };
+    let balancer = &config["routing"]["balancers"][0];
+    if balancer["tag"] == "auto"
+        && balancer["selector"]
+            .as_array()
+            .is_some_and(|tags| tags.iter().any(|value| value == tag))
+        && config["outbounds"]
+            .as_array()
+            .is_some_and(|outbounds| outbounds.iter().any(|outbound| outbound["tag"] == tag))
+    {
+        config["routing"]["balancers"][0]["fallbackTag"] = json!(tag);
+    }
 }
 
 fn actual_selection(core: &Path, runtime: &Path, state: &State, config: &Value) -> Option<Value> {
     let mut selected = state.selected.clone();
     let mut fallback = false;
     if selected == "auto" {
-        let result = command_output(
-            Command::new(core)
-                .args(["api", "bi"])
-                .arg(format!(
-                    "--server=unix://{}",
-                    runtime.join("api.sock").display()
-                ))
-                .args(["--timeout=1", "--json", "auto"]),
-            Duration::from_secs(2),
-            65536,
-        )
-        .ok()?;
-        if !result.success {
-            return None;
-        }
-        let body: Value = serde_json::from_slice(&result.stdout).ok()?;
-        let balancer = &body["balancer"];
-        let target = balancer["override"]["target"]
-            .as_str()
-            .or_else(|| balancer["principleTarget"]["tag"][0].as_str())
-            .or_else(|| balancer["principle_target"]["tag"][0].as_str());
-        let tag = if let Some(tag) = target.filter(|tag| !tag.is_empty()) {
+        let target = balancer_target(core, runtime).ok()?;
+        let tag = if let Some(tag) = target.as_deref() {
             tag
         } else {
             fallback = true;
@@ -1028,7 +1136,8 @@ pub fn serve(profile: &Path, core: &Path, runtime: &Path, uid: u32) -> Result<()
         let initial = store.read()?;
         engine.test_url = initial.test_url.clone();
         let (mut applied_state, mut applied_config) = candidate(core, profile, runtime, &initial)?;
-        preflight(core, runtime, &applied_state, Arc::clone(&cancel))?;
+        let selected = preflight(core, runtime, &applied_state, Arc::clone(&cancel))?;
+        seed_auto_fallback(&mut applied_config, selected.as_deref());
         engine.start(&applied_config)?;
         engine.ready()?;
         crate::dns::acquire(
@@ -1090,13 +1199,20 @@ pub fn serve(profile: &Path, core: &Path, runtime: &Path, uid: u32) -> Result<()
                 {
                     status.connection_state = ConnectionState::Starting;
                     status.save(runtime)?;
-                    let update =
-                        candidate(core, profile, runtime, &current).and_then(|(state, config)| {
+                    let update = candidate(core, profile, runtime, &current).and_then(
+                        |(state, mut config)| {
+                            // Preserve the runtime hint before equality checks:
+                            // an unchanged profile must not restart just because
+                            // its generated fallback is the first subscription node.
+                            seed_auto_fallback(&mut config, auto_fallback(&applied_config));
                             if config != applied_config || operation.is_some() {
-                                preflight(core, runtime, &state, Arc::clone(&cancel))?;
+                                let selected =
+                                    preflight(core, runtime, &state, Arc::clone(&cancel))?;
+                                seed_auto_fallback(&mut config, selected.as_deref());
                             }
                             Ok((state, config))
-                        });
+                        },
+                    );
                     match update {
                         Ok((state, config)) => {
                             if config != applied_config || operation.is_some() {
@@ -1211,6 +1327,39 @@ pub fn serve(profile: &Path, core: &Path, runtime: &Path, uid: u32) -> Result<()
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn measured_auto_fallback_survives_regeneration_without_pinning_selection() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../internal/whale/testdata/legacy.json")).unwrap();
+        let state: State = serde_json::from_value(fixture["state"].clone()).unwrap();
+        let mut applied = crate::config::generate(&state, "tun", 2180).unwrap();
+        let chosen = applied["routing"]["balancers"][0]["selector"][1]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let observer = applied["observatory"].clone();
+        seed_auto_fallback(&mut applied, Some(&chosen));
+        assert_eq!(auto_fallback(&applied), Some(chosen.as_str()));
+        assert_eq!(applied["observatory"], observer);
+        assert_eq!(
+            applied["routing"]["balancers"][0]["strategy"]["type"],
+            "leastPing"
+        );
+        let mut regenerated = crate::config::generate(&state, "tun", 2180).unwrap();
+        seed_auto_fallback(&mut regenerated, auto_fallback(&applied));
+        assert_eq!(regenerated, applied);
+        seed_auto_fallback(&mut regenerated, Some("direct"));
+        seed_auto_fallback(&mut regenerated, Some("node-removed"));
+        assert_eq!(regenerated, applied);
+        let mut manual_state = state;
+        manual_state.selected = chosen.strip_prefix("node-").unwrap().into();
+        let mut manual = crate::config::generate(&manual_state, "tun", 2180).unwrap();
+        let original = manual.clone();
+        seed_auto_fallback(&mut manual, Some(&chosen));
+        assert_eq!(manual, original);
+    }
+
     #[derive(Default)]
     struct FakeEngine {
         current: Option<Value>,
@@ -1605,5 +1754,198 @@ mod tests {
         assert!(commands.contains(&"/root/xray run -c /root/config.json"));
         assert!(!commands.contains(&"/root/xray run -c /different/config.json"));
         assert!(journal_commands(&json!({"commands":[""]})).is_err());
+    }
+
+    fn dns_candidate_state(hosts: &[&str]) -> State {
+        let mut state = State::default();
+        state.subscriptions.insert("test".into(), crate::model::Subscription {
+            nodes: hosts.iter().enumerate().map(|(index, host)| crate::model::Node {
+                id: format!("{index:016x}"),
+                name: format!("Node {index}"),
+                outbound: json!({"type":"trojan","server":host,"server_port":443,"password":"test"}),
+            }).collect(),
+            ..Default::default()
+        });
+        state
+    }
+
+    #[test]
+    fn dns_candidates_run_eight_workers_and_deduplicate_successes_and_failures() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Condvar, mpsc};
+        let names: Vec<_> = (0..16)
+            .map(|index| format!("host-{index}.invalid"))
+            .collect();
+        let mut hosts: Vec<_> = names.iter().map(String::as_str).collect();
+        hosts.extend([
+            "host-0.invalid",
+            "broken.invalid",
+            "broken.invalid",
+            "203.0.113.10",
+        ]);
+        let mut state = dns_candidate_state(&hosts);
+        state.subscriptions["test"].nodes[0].outbound["transport"] =
+            json!({"type":"httpupgrade","path":"/"});
+        let before = state.clone();
+        let calls = Mutex::new(std::collections::HashMap::<String, usize>::new());
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (entered, waiting) = mpsc::channel();
+        let release_gate = Arc::clone(&gate);
+        // Release even when too few workers arrive, so a regression fails instead
+        // of hanging the test process on an unreachable barrier.
+        let release = thread::spawn(move || {
+            let mut count = 0;
+            for _ in 0..8 {
+                if waiting.recv_timeout(Duration::from_secs(2)).is_err() {
+                    break;
+                }
+                count += 1;
+            }
+            *release_gate.0.lock().unwrap() = true;
+            release_gate.1.notify_all();
+            count
+        });
+        let resolved = resolve_candidate_with(
+            &state,
+            64,
+            Duration::from_secs(15),
+            Instant::now,
+            |host, timeout| {
+                assert!(timeout <= Duration::from_secs(3));
+                *calls.lock().unwrap().entry(host.into()).or_default() += 1;
+                let running = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(running, Ordering::SeqCst);
+                let _ = entered.send(());
+                let _guard = gate
+                    .1
+                    .wait_while(gate.0.lock().unwrap(), |open| !*open)
+                    .unwrap();
+                active.fetch_sub(1, Ordering::SeqCst);
+                if host == "broken.invalid" {
+                    bail!("test lookup failure");
+                }
+                Ok("203.0.113.1".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(release.join().unwrap(), 8);
+        assert_eq!(peak.load(Ordering::SeqCst), 8);
+        let calls = calls.into_inner().unwrap();
+        assert_eq!(calls.len(), 17);
+        assert!(calls.values().all(|count| *count == 1));
+        assert!(!calls.contains_key("203.0.113.10"));
+        let expected: Vec<_> = state
+            .nodes()
+            .into_iter()
+            .filter(|node| node.outbound["server"] != "broken.invalid")
+            .map(|node| node.id)
+            .collect();
+        let nodes = resolved.nodes();
+        assert_eq!(
+            nodes.iter().map(|node| node.id.clone()).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(nodes[0].outbound["transport"]["host"], "host-0.invalid");
+        assert_eq!(nodes.last().unwrap().outbound["server"], "203.0.113.10");
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn dns_candidates_manual_selection_never_waits_for_unselected_hosts() {
+        let mut state = dns_candidate_state(&["broken.invalid", "chosen.invalid", "other.invalid"]);
+        state.selected = state.subscriptions["test"].nodes[1].id.clone();
+        let calls = Mutex::new(Vec::new());
+        let resolved = resolve_candidate_with(
+            &state,
+            8,
+            Duration::from_secs(15),
+            Instant::now,
+            |host, _| {
+                calls.lock().unwrap().push(host.to_owned());
+                assert_eq!(host, "chosen.invalid");
+                Ok("203.0.113.2".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls.into_inner().unwrap(), ["chosen.invalid"]);
+        assert_eq!(resolved.nodes().len(), 1);
+        assert_eq!(resolved.nodes()[0].id, state.selected);
+        assert_eq!(state.nodes().len(), 3);
+        assert!(
+            resolve_candidate_with(
+                &state,
+                8,
+                Duration::from_secs(15),
+                Instant::now,
+                |host, _| {
+                    assert_eq!(host, "chosen.invalid");
+                    bail!("selected lookup failed")
+                }
+            )
+            .is_err()
+        );
+        state.subscriptions["test"].nodes[1].outbound["server"] = json!("2001:db8::1");
+        let resolved =
+            resolve_candidate_with(&state, 8, Duration::from_secs(15), Instant::now, |_, _| {
+                panic!("IP literals must not trigger DNS")
+            })
+            .unwrap();
+        assert_eq!(resolved.nodes()[0].outbound["server"], "2001:db8::1");
+    }
+
+    #[test]
+    fn dns_candidates_share_one_deadline_and_shrink_the_final_lookup_budget() {
+        use std::sync::atomic::AtomicU64;
+        let state = dns_candidate_state(&[
+            "one.invalid",
+            "two.invalid",
+            "three.invalid",
+            "four.invalid",
+            "203.0.113.10",
+        ]);
+        let started = Instant::now();
+        let elapsed = AtomicU64::new(0);
+        let calls = Mutex::new(Vec::new());
+        let resolved = resolve_candidate_with(
+            &state,
+            1,
+            Duration::from_secs(7),
+            || started + Duration::from_millis(elapsed.load(Ordering::SeqCst)),
+            |host, timeout| {
+                calls.lock().unwrap().push((host.to_owned(), timeout));
+                elapsed.fetch_add(timeout.as_millis() as u64, Ordering::SeqCst);
+                bail!("test lookup timeout")
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            calls.into_inner().unwrap(),
+            [
+                ("one.invalid".into(), Duration::from_secs(3)),
+                ("two.invalid".into(), Duration::from_secs(3)),
+                ("three.invalid".into(), Duration::from_secs(1)),
+            ]
+        );
+        assert_eq!(resolved.nodes().len(), 1);
+        assert_eq!(resolved.nodes()[0].outbound["server"], "203.0.113.10");
+        let elapsed = AtomicU64::new(0);
+        let resolved = resolve_candidate_with(
+            &state,
+            1,
+            Duration::from_secs(2),
+            || started + Duration::from_millis(elapsed.load(Ordering::SeqCst)),
+            |_, _| {
+                elapsed.store(2001, Ordering::SeqCst);
+                Ok("203.0.113.1".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.nodes().len(),
+            1,
+            "late answers must not escape the global deadline"
+        );
     }
 }

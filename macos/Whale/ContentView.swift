@@ -122,6 +122,9 @@ struct ContentView: View {
                             Text("Automatic selection").tag("auto")
                             ForEach(s.nodes) { Text($0.name).tag($0.id) }
                         }.disabled(model.busy != nil || s.nodes.isEmpty)
+                        if s.selected == "auto" {
+                            Text("Connects as soon as a server responds, then keeps checking for the lowest latency.").font(.caption).foregroundStyle(.secondary)
+                        }
                         HStack {
                             Button("Reconnect") { model.tunnel("restart") }.disabled(!s.tun.active || model.busy != nil)
                             Spacer()
