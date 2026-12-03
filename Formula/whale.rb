@@ -1,9 +1,9 @@
 class Whale < Formula
   desc "Native macOS VPN client with SwiftUI, routing rules, and Xray TUN"
   homepage "https://github.com/nagraver/vctl"
-  url "https://github.com/nagraver/vctl/releases/download/v0.6.1/whale-0.6.1-macos-arm64.tar.gz"
-  version "0.6.1"
-  sha256 "229bcf2c82120acc8c53917db5e25909ec822e01b7c2f5ebfd5ea65cd7be82a6"
+  url "https://github.com/nagraver/vctl/releases/download/v0.6.2/whale-0.6.2-macos-arm64.tar.gz"
+  version "0.6.2"
+  sha256 "304da9cab2887fdc9b07d788f17ee16bace385f70d7ce0d906b32839c6577a9e"
 
   depends_on arch: :arm64
   depends_on macos: :ventura
