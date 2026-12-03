@@ -248,6 +248,9 @@ fn outbound(node: &Node) -> Result<Value> {
         "trojan" => {
             json!({"servers":[{"address":source["server"],"port":source["server_port"],"password":source["password"]}]})
         }
+        "shadowsocks" => {
+            json!({"address":source["server"],"port":source["server_port"],"method":source["method"],"password":source["password"]})
+        }
         _ => bail!("unsupported outbound protocol"),
     };
     let mut stream = json!({"network":"tcp","security":"none"});
@@ -517,5 +520,37 @@ mod tests {
         let (_, mut s) = fixture();
         s.subscriptions["demo"].nodes = vec![s.subscriptions["demo"].nodes[0].clone(); 20_001];
         assert!(validate_state(&s).is_err());
+    }
+
+    #[test]
+    fn domain_shadowsocks_compiles_cipher_and_credentials_without_extra_tls() {
+        let node = crate::profiles::parse_uri(
+            "ss://chacha20-ietf-poly1305:test%3Apass@192.0.2.1:8388#Shadowsocks",
+        )
+        .unwrap();
+        let compiled = outbound(&node).unwrap();
+        assert_eq!(compiled["protocol"], "shadowsocks");
+        assert_eq!(
+            compiled["settings"],
+            json!({
+                "address":"192.0.2.1", "port":8388,
+                "method":"chacha20-ietf-poly1305", "password":"test:pass"
+            })
+        );
+        assert_eq!(
+            compiled["streamSettings"],
+            json!({"network":"tcp","security":"none"})
+        );
+    }
+
+    #[test]
+    fn domain_server_label_does_not_enable_automatic_selection() {
+        let (_, mut state) = fixture();
+        let node = &mut state.subscriptions["demo"].nodes[0];
+        node.name = "⚡ АВТО | Самый быстрый".into();
+        state.selected = node.id.clone();
+        let config = generate(&state, "proxy", 2180).unwrap();
+        assert!(config["routing"].get("balancers").is_none());
+        assert!(config.get("observatory").is_none());
     }
 }

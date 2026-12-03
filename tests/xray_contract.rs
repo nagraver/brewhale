@@ -35,6 +35,26 @@ fn bundled_engine_accepts_supported_protocols_and_transports() {
         .map(|s| s.as_str().unwrap().to_owned())
         .collect();
     uris.push("trojan://test@example.org:443?type=httpupgrade&path=%2Fconnect#Upgrade".into());
+    for (method, password) in [
+        ("aes-128-gcm", "test-password"),
+        ("aes-256-gcm", "test-password"),
+        ("chacha20-ietf-poly1305", "test-password"),
+        ("xchacha20-ietf-poly1305", "test-password"),
+        ("2022-blake3-aes-128-gcm", "AAAAAAAAAAAAAAAAAAAAAA=="),
+        (
+            "2022-blake3-aes-256-gcm",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        ),
+        (
+            "2022-blake3-chacha20-poly1305",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        ),
+    ] {
+        let mut uri = url::Url::parse("ss://example.org:8388#Shadowsocks").unwrap();
+        uri.set_username(method).unwrap();
+        uri.set_password(Some(password)).unwrap();
+        uris.push(uri.to_string());
+    }
     for uri in uris {
         let node = profiles::parse_uri(&uri).unwrap();
         let mut state = State {
@@ -125,10 +145,27 @@ fn helper_mutations_use_real_xray_and_keep_legacy_profile_fields() {
     assert_eq!(std::fs::read(home.join("state.json")).unwrap(), before);
 }
 
-/// Exercises the generated SOCKS -> VLESS -> HTTP path on loopback, then proves
-/// that stopping the VLESS server breaks that path (it cannot pass via direct).
 #[test]
 fn generated_proxy_round_trips_through_a_real_local_vless_server() {
+    assert_generated_proxy_round_trip(None);
+}
+
+#[test]
+fn generated_proxy_round_trips_through_a_real_local_shadowsocks_server() {
+    assert_generated_proxy_round_trip(Some(("chacha20-ietf-poly1305", "test:password@+/%")));
+}
+
+#[test]
+fn generated_proxy_round_trips_through_a_real_local_shadowsocks_2022_server() {
+    assert_generated_proxy_round_trip(Some((
+        "2022-blake3-aes-128-gcm",
+        "AAAAAAAAAAAAAAAAAAAAAA==",
+    )));
+}
+
+/// Send HTTP through the generated SOCKS -> proxy path. Stopping the proxy
+/// server must break that path while the origin stays up, ruling out bypass.
+fn assert_generated_proxy_round_trip(shadowsocks: Option<(&str, &str)>) {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::process::{Child, Command, Stdio};
@@ -236,17 +273,34 @@ fn generated_proxy_round_trips_through_a_real_local_vless_server() {
     // Xray 26.9.9 deliberately blocks private targets after remote-proxy
     // inbounds. Permit only this ephemeral loopback origin on the test server.
     // The generated client configuration remains unmodified.
-    let server_config = serde_json::json!({"log":{"loglevel":"none"},"inbounds":[{"listen":"127.0.0.1","port":server_port,"protocol":"vless","settings":{"clients":[{"id":uuid}],"decryption":"none"}}],"outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow","network":"tcp","ip":["127.0.0.1/32"],"port":origin_port.to_string()}]}}]});
+    let (protocol, settings, uri) = match shadowsocks {
+        Some((method, password)) => {
+            let mut uri =
+                url::Url::parse(&format!("ss://127.0.0.1:{server_port}#Loopback")).unwrap();
+            uri.set_username(method).unwrap();
+            // Url preserves existing escapes, including a literal percent sign.
+            uri.set_password(Some(&password.replace('%', "%25")))
+                .unwrap();
+            (
+                "shadowsocks",
+                serde_json::json!({"method":method,"password":password,"network":"tcp,udp"}),
+                uri.to_string(),
+            )
+        }
+        None => (
+            "vless",
+            serde_json::json!({"clients":[{"id":uuid}],"decryption":"none"}),
+            format!("vless://{uuid}@127.0.0.1:{server_port}?security=none#Loopback"),
+        ),
+    };
+    let server_config = serde_json::json!({"log":{"loglevel":"none"},"inbounds":[{"listen":"127.0.0.1","port":server_port,"protocol":protocol,"settings":settings}],"outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow","network":"tcp","ip":["127.0.0.1/32"],"port":origin_port.to_string()}]}}]});
     let server = start(
         &core,
         &server_config,
         &directory.path().join("server.json"),
         server_port,
     );
-    let node = profiles::parse_uri(&format!(
-        "vless://{uuid}@127.0.0.1:{server_port}?security=none#Loopback"
-    ))
-    .unwrap();
+    let node = profiles::parse_uri(&uri).unwrap();
     let mut state = State {
         selected: node.id.clone(),
         ..Default::default()
@@ -293,6 +347,6 @@ fn generated_proxy_round_trips_through_a_real_local_vless_server() {
     drop(server);
     assert!(
         client.get(&url).send().is_err(),
-        "traffic unexpectedly bypassed the VLESS server"
+        "traffic unexpectedly bypassed the {protocol} server"
     );
 }
