@@ -10,11 +10,12 @@
 ```sh
 brew tap nagraver/whale https://github.com/nagraver/whale.git
 brew trust --formula nagraver/whale/whale
-brew install whale
+brew install --formula whale
 open "$(brew --prefix whale)/Whale.app"
 ```
 
-Имя пакета — `whale`: для обновления достаточно `brew update` и `brew upgrade whale`.
+Имя пакета — `whale`: для обновления достаточно `brew update` и `brew upgrade --formula whale`.
+Флаг `--formula` отличает VPN-клиент от одноимённого стороннего cask в Homebrew.
 `nagraver/whale` — имя источника Homebrew, оно требуется только при его подключении.
 `brew trust` разрешает загрузку одной формулы в новых версиях Homebrew; в старых
 версиях без этой команды этот шаг можно пропустить. Если другой подключённый tap
@@ -269,7 +270,7 @@ open "$(brew --prefix local/whale/whale)/Whale.app"
 
    ```sh
    brew update
-   brew upgrade whale
+   brew upgrade --formula whale
    whale --version
    open "$(brew --prefix whale)/Whale.app"
    whale status
