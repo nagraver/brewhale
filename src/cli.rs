@@ -432,7 +432,7 @@ fn read_subscription_edit(input: impl Read) -> Result<SubscriptionEdit> {
     serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("Invalid subscription editor data"))
 }
 
-fn subscription_edit_url(raw: &str) -> Result<url::Url> {
+fn subscription_url(raw: &str) -> Result<url::Url> {
     if raw.len() > 16_384 || raw.trim() != raw || raw.chars().any(char::is_control) {
         bail!("Subscription URL must use HTTPS without userinfo or fragments");
     }
@@ -472,7 +472,7 @@ fn subscription_edit_candidate(
     if edit.interval < 60 {
         bail!("Minimum interval is 60 seconds");
     }
-    let address = subscription_edit_url(&edit.url)?;
+    let address = subscription_url(&edit.url)?;
     for (name, subscription) in &before.subscriptions {
         if name == key {
             continue;
@@ -536,21 +536,7 @@ fn validate_dns(key: &str, value: &str) -> Result<()> {
             bail!("Invalid DNS strategy");
         }
     } else {
-        let url = url::Url::parse(value)
-            .map_err(|_| anyhow::anyhow!("DNS requires HTTPS with a literal IP host"))?;
-        if url.scheme() != "https"
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.fragment().is_some()
-            || url.query().is_some()
-            || url.host_str().is_none_or(|host| {
-                host.trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_err()
-            })
-        {
-            bail!("DNS requires HTTPS with a literal IP host and no credentials");
-        }
+        config::validate_dns_resolver(value)?;
     }
     Ok(())
 }
@@ -635,18 +621,23 @@ fn run_operation(store: &Store, core: Option<&Path>, command: HelperCommand) -> 
                     Some(url) => url,
                     None => read_private_url()?,
                 };
-                if before.subscriptions.values().any(|sub| sub.url == url) {
+                let address = subscription_url(&url)?;
+                if before
+                    .subscriptions
+                    .values()
+                    .any(|sub| url::Url::parse(&sub.url).is_ok_and(|existing| existing == address))
+                {
                     bail!("Subscription already exists");
+                }
+                if let Some(name) = &name {
+                    valid_name(name)?;
+                    if before.subscriptions.contains_key(name) {
+                        bail!("Subscription name already exists");
+                    }
                 }
                 let sub = sources::fetch_subscription(&url, interval)?;
                 let name = match name {
-                    Some(name) => {
-                        valid_name(&name)?;
-                        if before.subscriptions.contains_key(&name) {
-                            bail!("Subscription name already exists");
-                        }
-                        name
-                    }
+                    Some(name) => name,
                     None => {
                         let base = if sub.title.trim().is_empty() {
                             "Subscription"
@@ -813,7 +804,14 @@ fn run_operation(store: &Store, core: Option<&Path>, command: HelperCommand) -> 
             } => {
                 for (kind, url) in [("geoip", geoip_url), ("geosite", geosite_url)] {
                     let old = before.geodata.get(kind);
-                    let url=url.filter(|url|!url.is_empty()).or_else(||old.map(|asset|asset.url.clone())).unwrap_or_else(||format!("https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/{kind}.dat"));
+                    let url = url
+                        .filter(|url| !url.is_empty())
+                        .or_else(|| old.map(|asset| asset.url.clone()))
+                        .unwrap_or_else(|| {
+                            format!(
+                                "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/{kind}.dat"
+                            )
+                        });
                     let interval = interval
                         .filter(|value| *value != 0)
                         .or_else(|| old.map(|asset| asset.interval))

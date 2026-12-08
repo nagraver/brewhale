@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub use whale::PROTOCOL_VERSION;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Server {

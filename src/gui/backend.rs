@@ -34,13 +34,7 @@ impl Backend {
             helper.is_file(),
             "The bundled VPN helper is missing. Reinstall Whale."
         );
-        let home = ["WHALE_HOME", "VCTL_HOME"]
-            .iter()
-            .find_map(|key| std::env::var_os(key).filter(|value| !value.is_empty()))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/vctl")
-            });
+        let home = whale::cli::default_home();
         Ok(Self { helper, home })
     }
 

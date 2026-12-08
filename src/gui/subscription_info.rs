@@ -1,4 +1,4 @@
-use super::{models::Subscription, theme};
+use super::{models::Subscription, preferences};
 use std::{collections::BTreeMap, path::Path};
 
 const SETTINGS_KEY: &str = "subscription_fields";
@@ -87,7 +87,7 @@ pub struct DisplayPreferences {
 
 impl DisplayPreferences {
     pub fn load(home: &Path) -> Result<Self, String> {
-        let settings = theme::ui_settings(home)?;
+        let settings = preferences::read(home)?;
         let Some(value) = settings.get(SETTINGS_KEY) else {
             return Ok(Self::default());
         };
@@ -104,24 +104,37 @@ impl DisplayPreferences {
     }
 
     pub fn set(&mut self, home: &Path, field: Field, visible: bool) -> Result<(), String> {
-        let mut fields = self.fields.clone();
-        fields.insert(field.key().into(), visible);
-        self.persist(home, fields)
+        self.persist(home, |fields| {
+            fields.insert(field.key().into(), visible);
+        })
     }
 
     pub fn set_all(&mut self, home: &Path, visible: bool) -> Result<(), String> {
-        let mut fields = self.fields.clone();
-        for field in Field::ALL {
-            fields.insert(field.key().into(), visible);
-        }
-        self.persist(home, fields)
+        self.persist(home, |fields| {
+            for field in Field::ALL {
+                fields.insert(field.key().into(), visible);
+            }
+        })
     }
 
-    fn persist(&mut self, home: &Path, fields: BTreeMap<String, bool>) -> Result<(), String> {
-        let value = serde_json::to_value(&fields)
-            .map_err(|_| "Subscription display settings could not be encoded.".to_string())?;
-        theme::set_ui_setting(home, SETTINGS_KEY, value)?;
-        self.fields = fields;
+    fn persist(
+        &mut self,
+        home: &Path,
+        change: impl FnOnce(&mut BTreeMap<String, bool>),
+    ) -> Result<(), String> {
+        self.fields = preferences::update(home, |settings| {
+            // Merge into the current file, not this window's cached preferences.
+            let mut fields = match settings.get(SETTINGS_KEY) {
+                Some(value) => serde_json::from_value(value.clone())
+                    .map_err(|_| "Subscription display settings are invalid.".to_string())?,
+                None => BTreeMap::new(),
+            };
+            change(&mut fields);
+            let value = serde_json::to_value(&fields)
+                .map_err(|_| "Subscription display settings could not be encoded.".to_string())?;
+            settings.insert(SETTINGS_KEY.into(), value);
+            Ok(fields)
+        })?;
         Ok(())
     }
 }

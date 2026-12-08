@@ -1,11 +1,13 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-mkdir -p dist/Whale.iconset
-xcrun swift -module-cache-path /private/tmp/whale-swift-cache scripts/render-icon.swift assets/whale.png dist/whale-icon.png
+mkdir -p dist
+iconset=$(mktemp -d "$PWD/dist/.icon.XXXXXX")/Whale.iconset
+trap 'rm -rf "${iconset%/Whale.iconset}"' EXIT HUP INT TERM
+mkdir -p "$iconset"
 for size in 16 32 128 256 512; do
-  sips -z "$size" "$size" dist/whale-icon.png --out "dist/Whale.iconset/icon_${size}x${size}.png" >/dev/null
+  sips -z "$size" "$size" assets/app-icon.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
   double=$((size * 2))
-  sips -z "$double" "$double" dist/whale-icon.png --out "dist/Whale.iconset/icon_${size}x${size}@2x.png" >/dev/null
+  sips -z "$double" "$double" assets/app-icon.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
-iconutil -c icns dist/Whale.iconset -o dist/Whale.icns
+iconutil -c icns "$iconset" -o dist/Whale.icns

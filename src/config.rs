@@ -139,6 +139,17 @@ fn https_url(value: &str) -> Result<Url> {
     Ok(url)
 }
 
+/// A literal resolver address avoids a bootstrap DNS lookup through the tunnel.
+/// Keep the same policy for CLI edits and profiles read by the system helper.
+pub fn validate_dns_resolver(value: &str) -> Result<()> {
+    let url = https_url(value)?;
+    ensure!(
+        matches!(url.host(), Some(Host::Ipv4(_)) | Some(Host::Ipv6(_))) && url.query().is_none(),
+        "DNS requires HTTPS with a literal IP host and no query or credentials"
+    );
+    Ok(())
+}
+
 fn digest_ok(value: &str) -> bool {
     value.len() == 64
         && value
@@ -182,11 +193,7 @@ pub fn validate_state(state: &State) -> Result<()> {
                 if value.is_empty() {
                     continue;
                 }
-                let url = https_url(value)?;
-                ensure!(
-                    matches!(url.host(), Some(Host::Ipv4(_)) | Some(Host::Ipv6(_))),
-                    "DNS resolver must contain an IP address"
-                );
+                validate_dns_resolver(value)?;
             }
             "strategy" => ensure!(
                 matches!(value.as_str(), "" | "UseIP" | "UseIPv4" | "UseIPv6"),

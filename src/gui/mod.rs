@@ -3,6 +3,7 @@ mod display_options;
 mod dropdown;
 mod editor;
 mod models;
+mod preferences;
 mod routing;
 mod subscription_info;
 mod theme;
@@ -1275,7 +1276,15 @@ impl Whale {
             .child(card(cx).child(heading("Application")).child(format!("Whale {}", s.version))
                 .child(div().text_size(px(14.)).text_color(colors.muted).child(s.home.clone()))
                 .child(row().child(control("open-profile").label("Open profile folder").custom(theme::quiet_button(cx))
-                    .on_click(move |_, _, cx| cx.open_url(&format!("file://{}", home.replace(' ', "%20")))))))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        match url::Url::from_directory_path(&home) {
+                            Ok(url) => cx.open_url(url.as_str()),
+                            Err(()) => {
+                                this.error = Some("The profile folder path is not absolute.".into());
+                                cx.notify();
+                            }
+                        }
+                    })))))
             .child(card(cx).child(heading("GeoIP / GeoSite"))
                 .child(div().text_size(px(14.)).text_color(colors.muted).child(format!("GeoIP: {}    GeoSite: {}",
                     if s.geodata.as_ref().is_some_and(|g| g.contains_key("geoip")) { "Installed" } else { "Not installed" },
@@ -1788,6 +1797,8 @@ pub fn run() {
             KeyBinding::new("cmd-w", CloseWindow, None),
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("escape", DismissOverlay, Some("WhaleModal")),
+            KeyBinding::new("escape", editor::CancelEditor, Some("WhaleEditor")),
+            KeyBinding::new("cmd-enter", editor::SaveEditor, Some("WhaleEditor")),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &Hide, cx| cx.hide());

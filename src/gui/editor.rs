@@ -65,10 +65,6 @@ impl Focusable for Editor {
 
 impl Editor {
     pub fn new(mut kind: EditorKind, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        cx.bind_keys([
-            KeyBinding::new("escape", CancelEditor, Some("WhaleEditor")),
-            KeyBinding::new("cmd-enter", SaveEditor, Some("WhaleEditor")),
-        ]);
         let mut name = String::new();
         let mut value = String::new();
         let mut second = String::new();

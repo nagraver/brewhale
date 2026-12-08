@@ -278,16 +278,39 @@ fn peer_uid(stream: &UnixStream) -> Result<u32> {
     }
 }
 fn frame(stream: &mut UnixStream, maximum: usize) -> Result<Vec<u8>> {
+    // Socket timeouts apply to each read, not the complete message. Without an
+    // absolute deadline a partial client can hold a controller worker (and its
+    // shutdown join) far beyond that limit by sending a byte before every timeout.
+    let timeout = stream
+        .read_timeout()?
+        .context("Control connection requires a read timeout")?;
+    let deadline = Instant::now() + timeout;
     let mut body = Vec::new();
-    let mut byte = [0_u8; 1];
+    let mut buffer = [0_u8; 4096];
     while body.len() <= maximum {
-        if stream.read(&mut byte)? == 0 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("Control response timed out")
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        // Each connection carries one request and one reply. Read chunks rather
+        // than issuing a read and setsockopt syscall for every JSON byte; leave
+        // space for the delimiter when the body is exactly at its limit.
+        let capacity = buffer
+            .len()
+            .min(maximum.saturating_sub(body.len()).saturating_add(1));
+        let read = match stream.read(&mut buffer[..capacity]) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if read == 0 {
             break;
         }
-        if byte[0] == b'\n' {
+        if let Some(newline) = buffer[..read].iter().position(|byte| *byte == b'\n') {
+            body.extend_from_slice(&buffer[..newline]);
             return Ok(body);
         }
-        body.push(byte[0]);
+        body.extend_from_slice(&buffer[..read]);
     }
     bail!("Incomplete or oversized control response")
 }

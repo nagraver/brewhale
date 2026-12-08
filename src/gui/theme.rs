@@ -1,14 +1,17 @@
-use super::dropdown::{Select, SelectState};
+use super::{
+    dropdown::{Select, SelectState},
+    preferences,
+};
 use gpui_kit::component::{
     Sizable, Theme, ThemeMode, button::ButtonCustomVariant, scroll::ScrollbarMode,
 };
 use gpui_kit::{App, Entity, Global, Hsla, Rgba, SharedString, prelude::*, px, rgb, rgba};
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
@@ -195,7 +198,7 @@ impl ThemeCatalog {
             }
             Err(message) => catalog.warning = Some(message),
         }
-        match ui_settings(home) {
+        match preferences::read(home) {
             Ok(settings) => {
                 if let Some(selected) = settings.get("theme") {
                     if let Some(id) = selected
@@ -274,12 +277,9 @@ impl ThemeCatalog {
                 .persist_noclobber(&destination)
                 .map_err(|_| "The theme file could not be saved.".to_string())?;
         }
-        if let Err(message) = persist_selection(&self.home, &selected) {
-            if !existing {
-                let _ = fs::remove_file(&destination);
-            }
-            return Err(message);
-        }
+        // The family is immutable and another window may already be using it.
+        // A failed preference save must not delete its shared theme file.
+        persist_selection(&self.home, &selected)?;
         self.merge(entries);
         self.refresh_choices();
         self.selected = selected;
@@ -554,49 +554,11 @@ fn theme_files(directory: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
-pub(super) fn ui_settings(home: &Path) -> Result<Map<String, Value>, String> {
-    let path = home.join("ui.json");
-    match fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
-        Err(_) => return Err("Appearance settings could not be read.".into()),
-        Ok(_) => (),
-    }
-    let value: Value = serde_json::from_slice(&read_bounded(&path, 64 * 1024)?)
-        .map_err(|_| "Appearance settings contain invalid JSON.".to_string())?;
-    value
-        .as_object()
-        .cloned()
-        .ok_or_else(|| "Appearance settings must be a JSON object.".into())
-}
-
 fn persist_selection(home: &Path, id: &str) -> Result<(), String> {
-    set_ui_setting(home, "theme", Value::String(id.into()))
-}
-
-pub(super) fn set_ui_setting(home: &Path, key: &str, value: Value) -> Result<(), String> {
-    let mut settings = ui_settings(home)?;
-    settings.insert(key.into(), value);
-    let bytes = serde_json::to_vec_pretty(&settings)
-        .map_err(|_| "Appearance settings could not be encoded.".to_string())?;
-    if bytes.len() > 64 * 1024 {
-        return Err("Appearance settings are too large to save.".into());
-    }
-    fs::create_dir_all(home)
-        .map_err(|_| "The appearance settings folder could not be created.".to_string())?;
-    let mut temporary = tempfile::NamedTempFile::new_in(home)
-        .map_err(|_| "Appearance settings could not be created.".to_string())?;
-    temporary
-        .write_all(&bytes)
-        .and_then(|_| temporary.as_file().sync_all())
-        .map_err(|_| "Appearance settings could not be saved.".to_string())?;
-    temporary
-        .persist(home.join("ui.json"))
-        .map_err(|_| "Appearance settings could not be saved.".to_string())?;
-    // The atomic rename is already committed; directory syncing is best effort.
-    if let Ok(directory) = File::open(home) {
-        let _ = directory.sync_all();
-    }
-    Ok(())
+    preferences::update(home, |settings| {
+        settings.insert("theme".into(), Value::String(id.into()));
+        Ok(())
+    })
 }
 
 fn apply_component_theme(theme: &mut Theme, p: Palette) {

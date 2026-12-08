@@ -9,12 +9,16 @@
 
 ```sh
 brew tap nagraver/whale https://github.com/nagraver/whale.git
-brew install --formula nagraver/whale/whale
-open "$(brew --prefix nagraver/whale/whale)/Whale.app"
+brew trust --formula nagraver/whale/whale
+brew install whale
+open "$(brew --prefix whale)/Whale.app"
 ```
 
-Если Whale уже установлен из прежнего tap `nagraver/vctl`, обновляйте его там:
-`brew update`, затем `brew upgrade --formula nagraver/vctl/whale`.
+Имя пакета — `whale`: для обновления достаточно `brew update` и `brew upgrade whale`.
+`nagraver/whale` — имя источника Homebrew, оно требуется только при его подключении.
+`brew trust` разрешает загрузку одной формулы в новых версиях Homebrew; в старых
+версиях без этой команды этот шаг можно пропустить. Если другой подключённый tap
+тоже содержит `whale`, укажите полное имя `nagraver/whale/whale`, чтобы выбрать источник.
 Архивы также доступны в [Releases](https://github.com/nagraver/whale/releases).
 
 ## Использование
@@ -60,7 +64,9 @@ whale down     # отключить VPN
 whale status   # показать состояние
 ```
 
-Профиль хранится в `~/.config/vctl`; GUI и CLI используют его совместно.
+Существующий каталог профиля `~/.config/vctl` сохранён для совместимости с
+установленной VPN-службой; он не связан с именем пакета Homebrew.
+GUI и CLI используют этот профиль совместно.
 Другой профиль задаётся через `WHALE_HOME` или параметр CLI `--home`.
 Профиль содержит секретные ссылки и ключи, поэтому не включается в исходники.
 Перед удалением приложения отключите VPN и выберите **Settings → Uninstall service**.
@@ -113,8 +119,8 @@ open dist/Whale.app
 Приложение получает локальную ad-hoc подпись. `make app` только собирает
 `dist/Whale.app`; установка приложения и системного помощника выполняется отдельно.
 `make build` собирает только CLI и помощник, без графических зависимостей.
-Иконка берётся из `assets/whale.png`. Небольшой Swift-скрипт используется только
-для подготовки иконки при сборке; само приложение не использует SwiftUI.
+Готовая иконка берётся из `assets/app-icon.png`; стандартные инструменты macOS
+`sips` и `iconutil` создают её размеры и формат `.icns`. Swift для сборки не нужен.
 
 ## Ручная установка через Homebrew
 
@@ -125,10 +131,20 @@ make package
 ```
 
 Команда создаёт `dist/whale-<version>-macos-arm64.tar.gz` и файл `.sha256`.
-Для упаковки нужны Python 3 и Go: они собирают лицензионные уведомления
-зависимостей. Для установки и работы приложения эти инструменты не нужны.
+Лицензии зависимостей и контрольные суммы файлов собирает отдельный инструмент
+на Rust в `tools/package-notices`. Он не входит в приложение. Go нужен только
+при упаковке: прочитать список зависимостей готового Xray и проверить их исходники
+для лицензионных уведомлений. Python не требуется.
 Архив содержит приложение, CLI, помощник, Xray, автодополнение команд и лицензии.
 Упаковка ничего не публикует и не устанавливает.
+
+Проверки инструмента упаковки запускаются отдельно от приложения:
+
+```sh
+cargo fmt --manifest-path tools/package-notices/Cargo.toml -- --check
+cargo clippy --locked --offline --manifest-path tools/package-notices/Cargo.toml --target-dir target/package-tools --all-targets -- -D warnings
+cargo test --locked --offline --manifest-path tools/package-notices/Cargo.toml --target-dir target/package-tools
+```
 
 Для собственного локального tap:
 
@@ -162,7 +178,7 @@ open "$(brew --prefix local/whale/whale)/Whale.app"
 
 ## Ручной выпуск релиза и обновление формулы
 
-Ниже пример для `0.7.2`; каждый следующий релиз получает новый номер.
+Ниже пример для `0.7.3`; каждый следующий релиз получает новый номер.
 Уже опубликованные архивы и теги не заменяйте. Все команды выполняются вручную
 из корня репозитория. Сначала публикуется архив, затем формула: пока архив не доступен,
 пользователи Homebrew продолжают получать предыдущий рабочий релиз.
@@ -172,7 +188,7 @@ open "$(brew --prefix local/whale/whale)/Whale.app"
    обычной проверкой Cargo, затем соберите архив:
 
    ```sh
-   release_version=0.7.2
+   release_version=0.7.3
    release_tag="v$release_version"
    release_archive="whale-$release_version-macos-arm64.tar.gz"
    MACOSX_DEPLOYMENT_TARGET=13.0 cargo check --offline --features gui
@@ -232,9 +248,9 @@ open "$(brew --prefix local/whale/whale)/Whale.app"
    сборкой. См. [публикацию черновика](https://cli.github.com/manual/gh_release_edit).
 
 5. Теперь обновите три поля в `Formula/whale.rb`: `version`, `url` и `sha256`.
-   Для примера выше версия — `0.7.2`, ссылка —
-   `https://github.com/nagraver/whale/releases/download/v0.7.2/whale-0.7.2-macos-arm64.tar.gz`,
-   сумма — первые 64 символа из `dist/whale-0.7.2-macos-arm64.tar.gz.sha256`.
+   Для примера выше версия — `0.7.3`, ссылка —
+   `https://github.com/nagraver/whale/releases/download/v0.7.3/whale-0.7.3-macos-arm64.tar.gz`,
+   сумма — первые 64 символа из `dist/whale-0.7.3-macos-arm64.tar.gz.sha256`.
    Отправьте формулу отдельным коммитом:
 
    ```sh
@@ -253,14 +269,13 @@ open "$(brew --prefix local/whale/whale)/Whale.app"
 
    ```sh
    brew update
-   brew upgrade --formula nagraver/whale/whale
+   brew upgrade whale
    whale --version
-   open "$(brew --prefix nagraver/whale/whale)/Whale.app"
+   open "$(brew --prefix whale)/Whale.app"
    whale status
    ```
 
-   Для существующей установки из `nagraver/vctl` используйте `nagraver/vctl/whale`
-   вместо `nagraver/whale/whale` в обеих командах. `upgrade` устанавливает новую
+   `upgrade` устанавливает новую
    версию; `reinstall` нужен только для повторной установки той же версии.
 
 Обновление интерфейса само по себе не требует перезапуска совместимого системного
