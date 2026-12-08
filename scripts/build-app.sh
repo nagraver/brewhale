@@ -6,6 +6,7 @@ version=$(cat VERSION)
 app_version=${version%%-*}
 arch=$(uname -m)
 core=${WHALE_BUILD_CORE:-.tools/xray}
+gui=target/release/whale-gui
 expected_core=$(cat XRAY_VERSION)
 actual_core=$("$core" version)
 case "$actual_core" in
@@ -26,11 +27,15 @@ case "$(./dist/whale --version)" in
   "whale $version") ;;
   *) echo "Cargo.toml and VERSION must match." >&2; exit 1 ;;
 esac
+case "$("$gui" --version)" in
+  "whale-gui $version") ;;
+  *) echo "Build the matching GPUI interface with make app." >&2; exit 1 ;;
+esac
 previous_build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist" 2>/dev/null || true)
 case "$previous_build" in ''|*[!0-9]*) previous_build=0 ;; esac
 build_number=$((previous_build + 1))
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Helpers"
-xcrun swiftc -parse-as-library -O -module-cache-path /private/tmp/whale-swift-cache -target "$arch-apple-macos13.0" -framework SwiftUI -framework AppKit macos/Whale/*.swift -o "$app/Contents/MacOS/Whale"
+cp "$gui" "$app/Contents/MacOS/Whale"
 cp dist/whale-helper "$app/Contents/MacOS/"
 cp dist/whale "$app/Contents/Helpers/whale"
 cp "$core" "$app/Contents/MacOS/xray"

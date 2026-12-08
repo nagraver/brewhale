@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 mkdir -p dist/Whale.iconset
-xcrun swift -module-cache-path /private/tmp/whale-swift-cache scripts/render-icon.swift macos/Whale/Assets/whale.png dist/whale-icon.png
+xcrun swift -module-cache-path /private/tmp/whale-swift-cache scripts/render-icon.swift assets/whale.png dist/whale-icon.png
 for size in 16 32 128 256 512; do
   sips -z "$size" "$size" dist/whale-icon.png --out "dist/Whale.iconset/icon_${size}x${size}.png" >/dev/null
   double=$((size * 2))

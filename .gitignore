@@ -1,6 +1,4 @@
 .tools/
-.local/
 dist/
-.DS_Store
 target/
-docs/superpowers/plans/
+.DS_Store

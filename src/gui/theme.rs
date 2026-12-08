@@ -1,0 +1,640 @@
+use gpui_kit::component::{Theme, ThemeMode, button::ButtonCustomVariant, scroll::ScrollbarMode};
+use gpui_kit::{App, Global, Hsla, Rgba, px, rgb, rgba};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
+
+const MAX_FILE_BYTES: usize = 1024 * 1024;
+const MAX_FAMILY_THEMES: usize = 64;
+const MAX_LOCAL_FILES: usize = 128;
+const DARK_ID: &str = "whale-dark";
+const LIGHT_ID: &str = "whale-light";
+
+pub const CONTROL_RADIUS: f32 = 10.;
+pub const PANEL_RADIUS: f32 = 14.;
+pub const DIALOG_RADIUS: f32 = 18.;
+pub const SCROLL_GUTTER: f32 = 16.;
+
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub background: Hsla,
+    pub panel: Hsla,
+    pub surface: Hsla,
+    pub elevated: Hsla,
+    pub element: Hsla,
+    pub hover: Hsla,
+    pub button_hover: Hsla,
+    pub selected: Hsla,
+    pub border: Hsla,
+    pub border_variant: Hsla,
+    pub text: Hsla,
+    pub muted: Hsla,
+    pub disabled: Hsla,
+    pub accent: Hsla,
+    pub accent_text: Hsla,
+    pub success: Hsla,
+    pub success_bg: Hsla,
+    pub error: Hsla,
+    pub error_bg: Hsla,
+    pub warning: Hsla,
+    pub overlay: Hsla,
+}
+
+impl Global for Palette {}
+
+impl Palette {
+    fn dark() -> Self {
+        Self {
+            background: rgb(0x1e222a).into(),
+            panel: rgb(0x252a33).into(),
+            surface: rgb(0x2d333e).into(),
+            elevated: rgb(0x303743).into(),
+            element: rgb(0x2b313c).into(),
+            hover: rgb(0x292f37).into(),
+            button_hover: rgb(0x3c5c58).into(),
+            selected: rgb(0x304e49).into(),
+            border: rgb(0x3a4351).into(),
+            border_variant: rgb(0x2c333e).into(),
+            text: rgb(0xd9dfe8).into(),
+            muted: rgb(0xa1aab8).into(),
+            disabled: rgb(0x737d8c).into(),
+            accent: rgb(0x79d7c5).into(),
+            accent_text: rgb(0x102c27).into(),
+            success: rgb(0x79d7c5).into(),
+            success_bg: rgb(0x304e49).into(),
+            error: rgb(0xf18b91).into(),
+            error_bg: rgb(0x462a33).into(),
+            warning: rgb(0xe5c282).into(),
+            overlay: rgba(0x10131899).into(),
+        }
+    }
+
+    fn light() -> Self {
+        Self {
+            background: rgb(0xf5f6f8).into(),
+            panel: rgb(0xeceff3).into(),
+            surface: rgb(0xffffff).into(),
+            elevated: rgb(0xffffff).into(),
+            element: rgb(0xedf0f4).into(),
+            hover: rgb(0xe7ecef).into(),
+            button_hover: rgb(0xc8e5de).into(),
+            selected: rgb(0xd3eae4).into(),
+            border: rgb(0xc2cad5).into(),
+            border_variant: rgb(0xdbe1e9).into(),
+            text: rgb(0x242b36).into(),
+            muted: rgb(0x596574).into(),
+            disabled: rgb(0x8a949f).into(),
+            accent: rgb(0x167466).into(),
+            accent_text: rgb(0xffffff).into(),
+            success: rgb(0x167466).into(),
+            success_bg: rgb(0xd3eae4).into(),
+            error: rgb(0xb33a46).into(),
+            error_bg: rgb(0xf9e3e5).into(),
+            warning: rgb(0x946700).into(),
+            overlay: rgba(0x131b2848).into(),
+        }
+    }
+}
+
+pub fn palette(cx: &App) -> Palette {
+    cx.try_global::<Palette>()
+        .copied()
+        .unwrap_or_else(Palette::dark)
+}
+
+/// Keep actionable controls distinct from the subtle hover of a whole list row.
+pub fn quiet_button(cx: &App) -> ButtonCustomVariant {
+    let p = palette(cx);
+    ButtonCustomVariant::new(cx)
+        .foreground(p.text)
+        .hover(p.button_hover)
+        .active(p.selected)
+}
+
+#[derive(Clone)]
+pub struct ThemeChoice {
+    pub id: String,
+    pub name: String,
+}
+
+struct Entry {
+    choice: ThemeChoice,
+    colors: Palette,
+    mode: ThemeMode,
+}
+
+pub struct ThemeCatalog {
+    pub choices: Vec<ThemeChoice>,
+    pub selected: String,
+    pub warning: Option<String>,
+    home: PathBuf,
+    entries: Vec<Entry>,
+}
+
+impl ThemeCatalog {
+    pub fn load(home: &Path) -> Self {
+        let mut catalog = Self {
+            choices: Vec::new(),
+            selected: DARK_ID.into(),
+            warning: None,
+            home: home.into(),
+            entries: vec![
+                Entry {
+                    choice: ThemeChoice {
+                        id: DARK_ID.into(),
+                        name: "Whale Dark".into(),
+                    },
+                    colors: Palette::dark(),
+                    mode: ThemeMode::Dark,
+                },
+                Entry {
+                    choice: ThemeChoice {
+                        id: LIGHT_ID.into(),
+                        name: "Whale Light".into(),
+                    },
+                    colors: Palette::light(),
+                    mode: ThemeMode::Light,
+                },
+            ],
+        };
+        let directory = home.join("themes");
+        match theme_files(&directory) {
+            Ok(files) => {
+                for path in files {
+                    match read_bounded(&path, MAX_FILE_BYTES).and_then(|bytes| parse_family(&bytes))
+                    {
+                        Ok(entries) => catalog.merge(entries),
+                        Err(_) => {
+                            catalog.warning = Some("Some local themes could not be loaded.".into())
+                        }
+                    }
+                }
+            }
+            Err(message) => catalog.warning = Some(message),
+        }
+        match ui_settings(home) {
+            Ok(settings) => {
+                if let Some(selected) = settings.get("theme") {
+                    if let Some(id) = selected
+                        .as_str()
+                        .filter(|id| catalog.entries.iter().any(|e| e.choice.id == *id))
+                    {
+                        catalog.selected = id.into();
+                    } else {
+                        catalog.warning =
+                            Some("The saved theme is unavailable. Using Whale Dark.".into());
+                    }
+                }
+            }
+            Err(_) => {
+                catalog.warning =
+                    Some("Appearance settings could not be read. Using Whale Dark.".into())
+            }
+        }
+        catalog.refresh_choices();
+        catalog
+    }
+
+    pub fn apply(&self, cx: &mut App) {
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.choice.id == self.selected)
+            .unwrap_or(&self.entries[0]);
+        Theme::change(entry.mode, None, cx);
+        cx.set_global(entry.colors);
+        Theme::update(cx, |theme| apply_component_theme(theme, entry.colors));
+    }
+
+    pub fn select(&mut self, id: &str, cx: &mut App) -> Result<(), String> {
+        if !self.entries.iter().any(|e| e.choice.id == id) {
+            return Err("That theme is no longer available.".into());
+        }
+        persist_selection(&self.home, id)?;
+        self.selected = id.into();
+        self.warning = None;
+        self.apply(cx);
+        Ok(())
+    }
+
+    pub fn import(&mut self, path: &Path, cx: &mut App) -> Result<(), String> {
+        let bytes = read_bounded(path, MAX_FILE_BYTES)?;
+        let entries = parse_family(&bytes)?;
+        let selected = entries[0].choice.id.clone();
+        let directory = self.home.join("themes");
+        ensure_directory(&directory)?;
+        let destination = directory.join(format!("{}.json", hex::encode(Sha256::digest(&bytes))));
+        let existing = match fs::symlink_metadata(&destination) {
+            Ok(_) => {
+                if read_bounded(&destination, MAX_FILE_BYTES)? != bytes {
+                    return Err("A different file already occupies this theme's location.".into());
+                }
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return Err("The local theme folder could not be read.".into()),
+        };
+        if !existing {
+            if theme_files(&directory)?.len() >= MAX_LOCAL_FILES {
+                return Err(
+                    "The local theme folder is full (128 files). Remove an unused theme first."
+                        .into(),
+                );
+            }
+            let mut temporary = tempfile::NamedTempFile::new_in(&directory)
+                .map_err(|_| "The theme file could not be created.".to_string())?;
+            temporary
+                .write_all(&bytes)
+                .and_then(|_| temporary.as_file().sync_all())
+                .map_err(|_| "The theme file could not be saved.".to_string())?;
+            temporary
+                .persist_noclobber(&destination)
+                .map_err(|_| "The theme file could not be saved.".to_string())?;
+        }
+        if let Err(message) = persist_selection(&self.home, &selected) {
+            if !existing {
+                let _ = fs::remove_file(&destination);
+            }
+            return Err(message);
+        }
+        self.merge(entries);
+        self.refresh_choices();
+        self.selected = selected;
+        self.warning = None;
+        self.apply(cx);
+        Ok(())
+    }
+
+    fn merge(&mut self, entries: Vec<Entry>) {
+        for entry in entries {
+            if !self
+                .entries
+                .iter()
+                .any(|current| current.choice.id == entry.choice.id)
+            {
+                self.entries.push(entry);
+            }
+        }
+    }
+
+    fn refresh_choices(&mut self) {
+        let mut used = HashSet::new();
+        self.choices = self
+            .entries
+            .iter()
+            .map(|entry| {
+                let mut choice = entry.choice.clone();
+                let mut suffix = 2;
+                while !used.insert(choice.name.clone()) {
+                    choice.name = format!("{} ({suffix})", entry.choice.name);
+                    suffix += 1;
+                }
+                choice
+            })
+            .collect();
+    }
+}
+
+#[derive(Deserialize)]
+struct FamilyFile {
+    name: String,
+    author: String,
+    themes: Vec<ThemeFile>,
+}
+
+#[derive(Deserialize)]
+struct ThemeFile {
+    name: String,
+    appearance: String,
+    style: HashMap<String, Value>,
+}
+
+fn valid_name(name: &str, limit: usize) -> bool {
+    !name.trim().is_empty() && name.chars().count() <= limit && !name.chars().any(char::is_control)
+}
+
+fn parse_family(bytes: &[u8]) -> Result<Vec<Entry>, String> {
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err("Theme files must be no larger than 1 MB.".into());
+    }
+    let family: FamilyFile = serde_json::from_slice(bytes).map_err(|_| {
+        "Choose a Zed theme family JSON file with name, author and themes fields.".to_string()
+    })?;
+    if !valid_name(&family.name, 128) || !valid_name(&family.author, 256) {
+        return Err("The theme family name or author is missing or too long.".into());
+    }
+    if family.themes.is_empty() || family.themes.len() > MAX_FAMILY_THEMES {
+        return Err("A theme family must contain between 1 and 64 themes.".into());
+    }
+    let hash = hex::encode(Sha256::digest(bytes));
+    family
+        .themes
+        .into_iter()
+        .enumerate()
+        .map(|(index, theme)| {
+            if !valid_name(&theme.name, 128) {
+                return Err("A theme name is missing or too long.".into());
+            }
+            let (mode, mut colors) = match theme.appearance.as_str() {
+                "dark" => (ThemeMode::Dark, Palette::dark()),
+                "light" => (ThemeMode::Light, Palette::light()),
+                _ => return Err("Theme appearance must be light or dark.".into()),
+            };
+            let mut recognized = 0;
+            macro_rules! import_color {
+            ($field:ident, $($key:literal),+) => {
+                if let Some(color) = read_color(&theme.style, &[$($key),+], &mut recognized)? {
+                    colors.$field = color;
+                }
+            };
+        }
+            import_color!(background, "background");
+            import_color!(panel, "panel.background");
+            import_color!(surface, "surface.background");
+            import_color!(elevated, "elevated_surface.background");
+            import_color!(element, "element.background", "ghost_element.background");
+            import_color!(button_hover, "element.hover", "ghost_element.hover");
+            import_color!(
+                selected,
+                "element.selected",
+                "element.active",
+                "ghost_element.selected"
+            );
+            import_color!(border, "border");
+            import_color!(border_variant, "border.variant");
+            import_color!(text, "text");
+            import_color!(muted, "text.muted");
+            import_color!(disabled, "text.disabled");
+            import_color!(
+                accent,
+                "text.accent",
+                "icon.accent",
+                "border.focused",
+                "border.selected"
+            );
+            import_color!(success, "success");
+            import_color!(success_bg, "success.background");
+            import_color!(error, "error");
+            import_color!(error_bg, "error.background");
+            import_color!(warning, "warning");
+            if let Some(value) = theme.style.get("accents").filter(|value| !value.is_null()) {
+                let accents = value
+                    .as_array()
+                    .filter(|values| values.len() <= 64)
+                    .ok_or_else(|| {
+                        "Theme accents must contain no more than 64 colors.".to_string()
+                    })?;
+                let mut first_accent = None;
+                for value in accents.iter().filter(|value| !value.is_null()) {
+                    let color = parse_color(value, "accents")?;
+                    first_accent.get_or_insert(color);
+                    recognized += 1;
+                }
+                if ![
+                    "text.accent",
+                    "icon.accent",
+                    "border.focused",
+                    "border.selected",
+                ]
+                .iter()
+                .any(|key| theme.style.get(*key).is_some_and(|value| !value.is_null()))
+                    && let Some(accent) = first_accent
+                {
+                    colors.accent = accent;
+                }
+            }
+            if recognized == 0 {
+                return Err("The theme contains no supported interface colors.".into());
+            }
+            colors.accent_text = contrast_text(colors.surface.blend(colors.accent));
+            // Row hover is intentionally quieter than buttons, including in imported themes.
+            colors.hover = colors.panel.blend(colors.button_hover.opacity(0.28));
+            Ok(Entry {
+                choice: ThemeChoice {
+                    id: format!("local:{hash}:{index}"),
+                    name: theme.name.trim().into(),
+                },
+                colors,
+                mode,
+            })
+        })
+        .collect()
+}
+
+fn read_color(
+    style: &HashMap<String, Value>,
+    keys: &[&str],
+    recognized: &mut usize,
+) -> Result<Option<Hsla>, String> {
+    let mut first = None;
+    for key in keys {
+        let Some(value) = style.get(*key).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let color = parse_color(value, key)?;
+        *recognized += 1;
+        if first.is_none() {
+            first = Some(color);
+        }
+    }
+    Ok(first)
+}
+
+fn parse_color(value: &Value, key: &str) -> Result<Hsla, String> {
+    let text = value
+        .as_str()
+        .filter(|v| v.len() <= 9 && v.starts_with('#'))
+        .ok_or_else(|| format!("Invalid color for {key}; use a hexadecimal color."))?;
+    Rgba::try_from(text)
+        .map(Into::into)
+        .map_err(|_| format!("Invalid color for {key}; use a hexadecimal color."))
+}
+
+// Pick text by luminance, so imported light accents do not receive white labels.
+fn contrast_text(background: Hsla) -> Hsla {
+    fn luminance(color: Rgba) -> f32 {
+        fn linear(c: f32) -> f32 {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+    }
+    let light = rgb(0xffffff);
+    let dark = rgb(0x101820);
+    let background = luminance(background.into());
+    if (background + 0.05) / (luminance(dark) + 0.05) > (1.05 / (background + 0.05)) {
+        dark.into()
+    } else {
+        light.into()
+    }
+}
+
+fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| "The theme or appearance file could not be opened.".to_string())?;
+    if !file
+        .metadata()
+        .map_err(|_| "The file could not be inspected.".to_string())?
+        .is_file()
+    {
+        return Err("Choose a regular JSON file.".into());
+    }
+    let mut bytes = Vec::new();
+    file.take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "The file could not be read.".to_string())?;
+    if bytes.len() > limit {
+        return Err("The theme or appearance file is too large (theme limit: 1 MB).".into());
+    }
+    Ok(bytes)
+}
+
+fn ensure_directory(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err("The local theme path must be a regular folder.".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::create_dir_all(path)
+            .map_err(|_| "The local theme folder could not be created.".into()),
+        Err(_) => Err("The local theme folder could not be read.".into()),
+    }
+}
+
+fn theme_files(directory: &Path) -> Result<Vec<PathBuf>, String> {
+    match fs::symlink_metadata(directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Ok(metadata) if metadata.is_dir() => (),
+        _ => return Err("The local theme path must be a regular folder.".into()),
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(directory)
+        .map_err(|_| "The local theme folder could not be read.".to_string())?
+    {
+        let entry = entry.map_err(|_| "A local theme file could not be read.".to_string())?;
+        if entry
+            .path()
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            files.push(entry.path());
+            if files.len() > MAX_LOCAL_FILES {
+                return Err("The local theme folder contains more than 128 theme files.".into());
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+pub(super) fn ui_settings(home: &Path) -> Result<Map<String, Value>, String> {
+    let path = home.join("ui.json");
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(_) => return Err("Appearance settings could not be read.".into()),
+        Ok(_) => (),
+    }
+    let value: Value = serde_json::from_slice(&read_bounded(&path, 64 * 1024)?)
+        .map_err(|_| "Appearance settings contain invalid JSON.".to_string())?;
+    value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "Appearance settings must be a JSON object.".into())
+}
+
+fn persist_selection(home: &Path, id: &str) -> Result<(), String> {
+    set_ui_setting(home, "theme", Value::String(id.into()))
+}
+
+pub(super) fn set_ui_setting(home: &Path, key: &str, value: Value) -> Result<(), String> {
+    let mut settings = ui_settings(home)?;
+    settings.insert(key.into(), value);
+    let bytes = serde_json::to_vec_pretty(&settings)
+        .map_err(|_| "Appearance settings could not be encoded.".to_string())?;
+    if bytes.len() > 64 * 1024 {
+        return Err("Appearance settings are too large to save.".into());
+    }
+    fs::create_dir_all(home)
+        .map_err(|_| "The appearance settings folder could not be created.".to_string())?;
+    let mut temporary = tempfile::NamedTempFile::new_in(home)
+        .map_err(|_| "Appearance settings could not be created.".to_string())?;
+    temporary
+        .write_all(&bytes)
+        .and_then(|_| temporary.as_file().sync_all())
+        .map_err(|_| "Appearance settings could not be saved.".to_string())?;
+    temporary
+        .persist(home.join("ui.json"))
+        .map_err(|_| "Appearance settings could not be saved.".to_string())?;
+    // The atomic rename is already committed; directory syncing is best effort.
+    if let Ok(directory) = File::open(home) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
+fn apply_component_theme(theme: &mut Theme, p: Palette) {
+    theme.font_family = ".SystemUIFont".into();
+    theme.font_size = px(16.);
+    theme.mono_font_size = px(14.);
+    theme.radius = px(CONTROL_RADIUS);
+    theme.radius_lg = px(PANEL_RADIUS);
+    theme.window_radius = px(PANEL_RADIUS);
+    theme.scrollbar_mode = ScrollbarMode::Always;
+    theme.focus_ring = true;
+    macro_rules! set {
+        ($color:expr; $($field:ident),+ $(,)?) => { $(theme.colors.$field = $color;)+ };
+    }
+    set!(p.background; background, table, list, tab, status_bar);
+    set!(p.panel; sidebar, tab_bar, tab_bar_segmented, table_head, table_foot, title_bar, list_head);
+    set!(p.surface; group_box, accordion, table_even, list_even, tab_active);
+    set!(p.elevated; popover);
+    set!(p.element; button, button_secondary, secondary, muted, skeleton, switch);
+    set!(p.button_hover; button_hover, button_secondary_hover, secondary_hover);
+    set!(p.hover; list_hover, table_hover);
+    set!(p.selected; accent, button_active, button_secondary_active, secondary_active, selection,
+        list_active, table_active, sidebar_accent, sidebar_primary, drop_target);
+    set!(p.border; border, input, window_border);
+    set!(p.muted.opacity(0.55); scrollbar_thumb);
+    set!(p.border_variant; sidebar_border, title_bar_border, status_bar_border, table_row_border, chart_grid);
+    set!(p.text; foreground, button_foreground, button_secondary_foreground, secondary_foreground,
+        accent_foreground, popover_foreground, group_box_foreground, sidebar_foreground,
+        sidebar_accent_foreground, sidebar_primary_foreground, tab_active_foreground, table_head_foreground,
+        table_foot_foreground, switch_thumb);
+    set!(p.muted; muted_foreground, tab_foreground, description_list_label_foreground, scrollbar_thumb_hover);
+    set!(p.panel; description_list_label);
+    set!(p.accent; primary, button_primary, info, button_info, caret, ring, link, link_hover,
+        link_active, drag_border, list_active_border, table_active_border, list_highlight_foreground,
+        progress_bar, slider_bar, slider_thumb);
+    set!(p.accent_text; primary_foreground, button_primary_foreground, info_foreground, button_info_foreground);
+    let accent_hover = p.accent.blend(p.text.opacity(0.10));
+    let accent_active = p.accent.blend(p.text.opacity(0.18));
+    set!(accent_hover; primary_hover, button_primary_hover, info_hover, button_info_hover);
+    set!(accent_active; primary_active, button_primary_active, info_active, button_info_active);
+    set!(p.success; success, button_success, chart_bullish, green);
+    set!(p.success_bg; green_light);
+    set!(contrast_text(p.surface.blend(p.success)); success_foreground, button_success_foreground);
+    set!(p.success.blend(p.text.opacity(0.10)); success_hover, button_success_hover);
+    set!(p.success.blend(p.text.opacity(0.18)); success_active, button_success_active);
+    set!(p.error; danger, button_danger, chart_bearish, red);
+    set!(p.error_bg; red_light);
+    set!(contrast_text(p.surface.blend(p.error)); danger_foreground, button_danger_foreground);
+    set!(p.error.blend(p.text.opacity(0.10)); danger_hover, button_danger_hover);
+    set!(p.error.blend(p.text.opacity(0.18)); danger_active, button_danger_active);
+    set!(p.warning; warning, button_warning, yellow);
+    set!(contrast_text(p.surface.blend(p.warning)); warning_foreground, button_warning_foreground);
+    set!(p.warning.blend(p.text.opacity(0.10)); warning_hover, button_warning_hover);
+    set!(p.warning.blend(p.text.opacity(0.18)); warning_active, button_warning_active);
+    set!(p.overlay; overlay);
+    set!(p.background.opacity(0.); scrollbar);
+}

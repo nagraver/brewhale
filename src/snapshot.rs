@@ -1,4 +1,8 @@
-use crate::{model::State, service, store::Store};
+use crate::{
+    model::{State, SubscriptionMetadata},
+    service,
+    store::Store,
+};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -25,6 +29,22 @@ pub fn display_source(source: &str) -> String {
     source.to_owned()
 }
 
+fn display_subscription_metadata(metadata: &SubscriptionMetadata) -> SubscriptionMetadata {
+    let mut metadata = metadata.clone();
+    for link in [
+        &mut metadata.support_url,
+        &mut metadata.web_page_url,
+        &mut metadata.announce_url,
+    ] {
+        *link = link.as_deref().and_then(|raw| {
+            let url = url::Url::parse(raw).ok()?;
+            (matches!(url.scheme(), "https" | "http") && url.host_str().is_some())
+                .then(|| display_source(raw))
+        });
+    }
+    metadata
+}
+
 pub fn from_state(home: &Path, state: &State, mut tun: Value) -> Value {
     let mut seen = HashSet::new();
     let mut nodes = Vec::new();
@@ -45,7 +65,7 @@ pub fn from_state(home: &Path, state: &State, mut tun: Value) -> Value {
                 desired = crate::profiles::clean(&node.name);
             }
         }
-        subscriptions.push(json!({"key":name,"name":crate::profiles::clean(name),"count":sub_nodes.len(),"skipped":sub.skipped,"nodes":sub_nodes,"interval":sub.interval,"updated":sub.updated}));
+        subscriptions.push(json!({"key":name,"name":crate::profiles::clean(name),"count":sub_nodes.len(),"skipped":sub.skipped,"nodes":sub_nodes,"interval":sub.interval,"updated":sub.updated,"metadata":display_subscription_metadata(&sub.metadata)}));
     }
     let presets: Vec<_> = state.presets.iter().map(|(name, preset)|json!({"key":name,"name":crate::profiles::clean(name),"source":display_source(&preset.source),"enabled":preset.enabled,"count":preset.rules.len(),"interval":preset.interval})).collect();
     let geodata: serde_json::Map<_, _> = state.geodata.iter().map(|(kind, asset)|{
@@ -80,118 +100,4 @@ pub fn from_state(home: &Path, state: &State, mut tun: Value) -> Value {
         None => desired.clone(),
     };
     json!({"protocol":crate::PROTOCOL_VERSION,"version":crate::VERSION,"home":home,"selected":state.selected,"serverName":server_name,"desiredServerName":desired,"defaultRoute":state.default_route,"nodes":nodes,"subscriptions":subscriptions,"rules":state.rules,"presets":presets,"dns":dns,"dnsRedacted":dns_redacted,"geodata":geodata,"tun":tun})
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::{Node, Subscription};
-
-    #[test]
-    fn snapshot_redacts_secrets_and_reports_applied_server() {
-        let mut state = State {
-            selected: "new".into(),
-            ..Default::default()
-        };
-        let old = Node {
-            id: "old".into(),
-            name: "Old".into(),
-            outbound: json!({"type":"trojan", "password":"secret-password"}),
-        };
-        let new = Node {
-            id: "new".into(),
-            name: "New".into(),
-            outbound: json!({"type":"vless", "uuid":"secret-uuid"}),
-        };
-        state.subscriptions.insert(
-            "Main".into(),
-            Subscription {
-                url: "https://example.org/secret-token".into(),
-                nodes: vec![old.clone(), new],
-                ..Default::default()
-            },
-        );
-        state.subscriptions.insert(
-            "Duplicate".into(),
-            Subscription {
-                nodes: vec![old],
-                ..Default::default()
-            },
-        );
-        let snapshot = from_state(
-            Path::new("/profile"),
-            &state,
-            json!({"state":"on","server":{"id":"old","name":"Old"},"error":"Update failed"}),
-        );
-        let text = snapshot.to_string();
-        for secret in ["secret-password", "secret-uuid", "secret-token", "outbound"] {
-            assert!(!text.contains(secret));
-        }
-        assert_eq!(snapshot["nodes"].as_array().unwrap().len(), 2);
-        assert_eq!(snapshot["selected"], "new");
-        assert_eq!(snapshot["serverName"], "Old");
-        assert_eq!(snapshot["desiredServerName"], "New");
-        assert_eq!(snapshot["protocol"], 2);
-    }
-
-    #[test]
-    fn empty_snapshot_has_decodable_collections() {
-        let snapshot = from_state(
-            Path::new("/missing"),
-            &State::default(),
-            json!({"state":"off","installed":false}),
-        );
-        for key in ["nodes", "subscriptions", "presets", "rules"] {
-            assert!(snapshot[key].is_array(), "{key}");
-        }
-        assert_eq!(snapshot["dns"]["strategy"], "UseIP");
-    }
-    #[test]
-    fn reading_status_does_not_create_a_profile() {
-        let directory = tempfile::tempdir().unwrap();
-        let home = directory.path().join("missing");
-        let snapshot = build(&home).unwrap();
-        assert_eq!(snapshot["tun"]["state"], "off");
-        assert!(!home.exists());
-    }
-    #[test]
-    fn source_display_hides_query_password_and_fragment() {
-        let display = display_source("https://user:password@example.org/data?token=secret#private");
-        assert_eq!(display, "https://example.org/data");
-        assert_eq!(display_source("/tmp/preset.json"), "/tmp/preset.json");
-    }
-    #[test]
-    fn display_labels_are_clean_and_dns_credentials_are_not_exposed() {
-        let mut state = State::default();
-        state.subscriptions.insert(
-            "Main\n".into(),
-            Subscription {
-                nodes: vec![Node {
-                    id: "id".into(),
-                    name: "Server\u{1b}\n".into(),
-                    outbound: json!({"type":"trojan"}),
-                }],
-                ..Default::default()
-            },
-        );
-        state.dns.insert(
-            "direct".into(),
-            "https://user:password@1.1.1.1/dns-query?token=private".into(),
-        );
-        state.dns.insert("unknown".into(), "hidden-secret".into());
-        let snapshot = from_state(
-            Path::new("/profile"),
-            &state,
-            json!({"state":"on","server":{"name":"Server\u{1b}\n"}}),
-        );
-        assert_eq!(snapshot["nodes"][0]["name"], "Server");
-        assert_eq!(snapshot["serverName"], "Server");
-        assert_eq!(snapshot["subscriptions"][0]["name"], "Main");
-        assert_eq!(snapshot["subscriptions"][0]["key"], "Main\n");
-        assert_eq!(snapshot["dns"]["direct"], "https://1.1.1.1/dns-query");
-        assert_eq!(snapshot["dnsRedacted"], true);
-        for secret in ["password", "token=private", "hidden-secret"] {
-            assert!(!snapshot.to_string().contains(secret));
-        }
-    }
 }

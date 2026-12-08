@@ -21,8 +21,38 @@ pub struct Subscription {
     pub nodes: Vec<Node>,
     pub title: String,
     pub skipped: usize,
+    pub metadata: SubscriptionMetadata,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// Optional provider facts, kept separately from local refresh settings.
+/// A missing numeric field is unknown; an explicit zero is retained.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SubscriptionMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    /// Unix seconds. Some providers use zero for an unlimited subscription.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expire: Option<u64>,
+    /// The provider's recommended refresh interval, converted to seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_interval: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub announce: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub support_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_page_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub announce_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

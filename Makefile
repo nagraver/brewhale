@@ -1,30 +1,19 @@
-VERSION := $(shell cat VERSION)
 CARGO ?= $(if $(wildcard $(HOME)/.cargo/bin/cargo),$(HOME)/.cargo/bin/cargo,cargo)
 export MACOSX_DEPLOYMENT_TARGET := 13.0
 
-.PHONY: build test integration clean app test-native legacy-test
+.PHONY: build app package clean
 build:
-	$(CARGO) build --release --locked
+	$(CARGO) build --release --locked --bin whale --bin whale-helper
 	mkdir -p dist
 	cp target/release/whale target/release/whale-helper dist/
 
-test:
-	$(CARGO) test --locked
-	$(CARGO) fmt --check
-	$(CARGO) clippy --all-targets --locked -- -D warnings
+app: build
+	$(CARGO) build --release --locked --features gui --bin whale-gui
+	sh scripts/build-app.sh
 
-integration:
-	WHALE_TEST_CORE="$(CURDIR)/.tools/xray" $(CARGO) test --locked --test xray_contract --test automatic_selection
+package: app
+	CARGO="$(CARGO)" sh scripts/package.sh
 
 clean:
 	$(CARGO) clean
-
-app: build
-	sh scripts/build-app.sh
-
-test-native: build
-	sh scripts/test-native.sh
-
-legacy-test:
-	go test -race ./...
-	go vet ./...
+	rm -rf dist

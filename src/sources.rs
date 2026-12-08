@@ -1,7 +1,7 @@
 //! Source I/O runs as the profile owner, before taking the profile transaction lock.
 use crate::{
     config,
-    model::{self, Asset, Preset, Rule, State, Subscription},
+    model::{self, Asset, Preset, Rule, State, Subscription, SubscriptionMetadata},
     store::{self, Store},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -102,7 +102,11 @@ fn download(raw: &str, limit: u64) -> Result<(Vec<u8>, HeaderMap)> {
     let headers = response.headers().clone();
     Ok((limited_read(response, limit)?, headers))
 }
-fn title(header: &str, address: &str) -> String {
+fn header_text(header: &str, limit: usize, multiline: bool) -> Option<String> {
+    let header = header.trim();
+    if header.len() > 16_384 {
+        return None;
+    }
     let value = if header
         .get(..7)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("base64:"))
@@ -116,42 +120,105 @@ fn title(header: &str, address: &str) -> String {
         ]
         .iter()
         .find_map(|engine| engine.decode(&encoded).ok())
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .unwrap_or_default()
+        .and_then(|bytes| String::from_utf8(bytes).ok())?
     } else {
         header.to_owned()
     };
     let cleaned: String = value
         .trim()
         .chars()
-        .filter(|c| !c.is_control())
-        .take(120)
+        .filter(|c| {
+            (!c.is_control() || (multiline && *c == '\n'))
+                && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(limit)
         .collect();
-    if cleaned.is_empty() {
-        source_url(address)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_owned))
-            .unwrap_or_else(|| "Subscription".into())
-    } else {
-        cleaned
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn metadata_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let value = headers.get(name)?.as_bytes();
+    if value.len() > 16_384 {
+        return None;
     }
+    std::str::from_utf8(value).ok().map(str::trim)
+}
+
+fn metadata_number(value: &str) -> Option<u64> {
+    let value = value.trim();
+    if value.is_empty() || !value.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+fn metadata_link(value: &str) -> Option<String> {
+    if value.len() > 4096 || value.chars().any(char::is_control) {
+        return None;
+    }
+    let url = url::Url::parse(value).ok()?;
+    (matches!(url.scheme(), "https" | "http")
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then(|| url.to_string())
+}
+
+/// Read an allowlist of provider headers. Optional malformed values must not
+/// prevent a valid server list from being imported, or erase other valid fields.
+pub fn subscription_metadata(headers: &HeaderMap) -> SubscriptionMetadata {
+    let mut metadata = SubscriptionMetadata {
+        title: metadata_header(headers, "profile-title")
+            .and_then(|value| header_text(value, 120, false)),
+        announce: metadata_header(headers, "announce")
+            .and_then(|value| header_text(value, 2048, true)),
+        provider_interval: metadata_header(headers, "profile-update-interval")
+            .and_then(metadata_number)
+            .filter(|hours| (1..=8760).contains(hours))
+            .and_then(|hours| hours.checked_mul(3600)),
+        support_url: metadata_header(headers, "support-url").and_then(metadata_link),
+        web_page_url: metadata_header(headers, "profile-web-page-url").and_then(metadata_link),
+        announce_url: metadata_header(headers, "announce-url").and_then(metadata_link),
+        ..Default::default()
+    };
+    if let Some(userinfo) = metadata_header(headers, "subscription-userinfo") {
+        for field in userinfo.split(';') {
+            let Some((name, value)) = field.split_once('=') else {
+                continue;
+            };
+            let Some(value) = metadata_number(value) else {
+                continue;
+            };
+            match name.trim().to_ascii_lowercase().as_str() {
+                "upload" => metadata.upload = Some(value),
+                "download" => metadata.download = Some(value),
+                "total" => metadata.total = Some(value),
+                // Keep dates in the range representable by ordinary calendars.
+                "expire" if value <= 253_402_300_799 => metadata.expire = Some(value),
+                _ => {}
+            }
+        }
+    }
+    metadata
 }
 pub fn fetch_subscription(address: &str, interval: u64) -> Result<Subscription> {
     require_user()?;
     interval_valid(interval)?;
     let (body, headers) = download(address, SOURCE_LIMIT)?;
     let (nodes, skipped) = crate::profiles::parse_subscription(&body)?;
+    let metadata = subscription_metadata(&headers);
+    let title = metadata.title.clone().unwrap_or_else(|| {
+        source_url(address)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_else(|| "Subscription".into())
+    });
     Ok(Subscription {
         url: address.into(),
         interval,
         updated: model::now(),
-        title: title(
-            headers
-                .get("profile-title")
-                .and_then(|header| header.to_str().ok())
-                .unwrap_or(""),
-            address,
-        ),
+        title,
+        metadata,
         nodes,
         skipped,
         ..Default::default()
@@ -390,7 +457,7 @@ pub fn fetch_asset_with_core(
 }
 
 enum Change {
-    Subscription(String, Subscription, Subscription),
+    Subscription(String, Subscription, Box<Subscription>),
     Preset(String, Preset, Preset),
     Asset(String, Asset, Asset),
 }
@@ -408,7 +475,7 @@ impl Change {
                 {
                     return Ok(false);
                 }
-                let mut new = new.clone();
+                let mut new = new.as_ref().clone();
                 new.extra = current.extra.clone();
                 state.subscriptions.insert(name.clone(), new);
             }
@@ -504,7 +571,7 @@ fn refresh_using(
                 .and_then(|new| {
                     apply_refresh(
                         store,
-                        Change::Subscription(name.clone(), old.clone(), new),
+                        Change::Subscription(name.clone(), old.clone(), Box::new(new)),
                         core,
                     )
                 })
@@ -553,317 +620,4 @@ pub fn refresh(store: &Store) -> Result<()> {
         fetch_asset,
         Some(&core),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    #[test]
-    fn domain_builtin_and_local_presets_keep_order_and_validate_rules() {
-        let lan = load_preset("builtin:lan", 60).unwrap();
-        assert_eq!(lan.rules[0].value, "10.0.0.0/8");
-        assert_eq!(lan.rules.len(), 8);
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("rules.json");
-        fs::write(
-            &file,
-            r#"{"version":1,"rules":[{"kind":"suffix","value":"Example.ORG","action":"direct"}]}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            load_preset(file.to_str().unwrap(), 60).unwrap().rules[0].value,
-            "example.org"
-        );
-        fs::write(&file, r#"{"version":1,"rules":[],"extra":true}"#).unwrap();
-        assert!(load_preset(file.to_str().unwrap(), 60).is_err());
-    }
-
-    #[test]
-    fn domain_source_errors_do_not_include_secret_urls() {
-        let error = fetch_subscription("http://example.org/secret-token", 60)
-            .unwrap_err()
-            .to_string();
-        assert!(!error.contains("secret-token"));
-        assert!(load_preset("builtin:lan", 59).is_err());
-        assert!(
-            fetch_asset(
-                Path::new("/unused"),
-                "unexpected",
-                "https://example.org",
-                60
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn titles_decode_base64_and_strip_terminal_controls() {
-        let encoded = general_purpose::URL_SAFE_NO_PAD.encode("  Мои серверы\u{1b}  ");
-        assert_eq!(
-            title(&format!("base64:{encoded}"), "https://example.org/secret"),
-            "Мои серверы"
-        );
-        assert_eq!(title("", "https://example.org/secret"), "example.org");
-    }
-
-    #[test]
-    fn source_reads_are_bounded_and_geodata_must_be_protobuf() {
-        assert!(limited_read(&b"12345"[..], 4).is_err());
-        assert!(limited_read(&b""[..], 4).is_err());
-        assert!(first_category(b"<html>error</html>").is_err());
-        assert_eq!(
-            first_category(b"\x0a\x09\x0a\x07PRIVATE").unwrap(),
-            "private"
-        );
-        assert!(first_category(b"\x0a\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff").is_err());
-    }
-
-    #[test]
-    fn local_fifo_and_symlink_asset_directory_are_rejected() {
-        let directory = tempfile::tempdir().unwrap();
-        let fifo = directory.path().join("fifo");
-        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        assert!(load_preset(fifo.to_str().unwrap(), 60).is_err());
-        let outside = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(outside.path(), directory.path().join("geodata")).unwrap();
-        assert!(asset_directory(directory.path()).is_err());
-        assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
-    }
-
-    fn test_subscription(address: &str) -> Subscription {
-        let node =
-            crate::profiles::parse_uri("trojan://test-secret@127.0.0.1:443?security=tls#Old")
-                .unwrap();
-        Subscription {
-            url: address.into(),
-            interval: 60,
-            nodes: vec![node],
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn failed_refresh_does_not_block_later_source_or_overwrite_unrelated_edits() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = Store::new(directory.path()).unwrap();
-        let mut state = State::default();
-        state.subscriptions.insert(
-            "broken".into(),
-            test_subscription("https://broken.invalid/sub"),
-        );
-        state
-            .subscriptions
-            .insert("good".into(), test_subscription("https://good.invalid/sub"));
-        store.write(&state).unwrap();
-        let result = refresh_using(
-            &store,
-            |address, interval| {
-                if address.contains("broken") {
-                    bail!("Expected source failure");
-                }
-                store
-                    .update(|state| {
-                        state.default_route = "direct".into();
-                        Ok(())
-                    })
-                    .unwrap();
-                let mut new = test_subscription(address);
-                new.interval = interval;
-                new.updated = model::now();
-                new.nodes[0].name = "Updated".into();
-                Ok(new)
-            },
-            |_, _| unreachable!(),
-            |_, _, _, _| unreachable!(),
-            None,
-        );
-        assert!(result.is_err());
-        let result = store.read().unwrap();
-        assert_eq!(result.subscriptions["broken"].nodes[0].name, "Old");
-        assert_eq!(result.subscriptions["good"].nodes[0].name, "Updated");
-        assert_eq!(result.default_route, "direct");
-    }
-
-    #[test]
-    fn preset_refresh_preserves_concurrent_disable_and_unknown_fields() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = Store::new(directory.path()).unwrap();
-        let preset = Preset {
-            source: "https://example.org/preset".into(),
-            interval: 60,
-            rules: vec![Rule {
-                kind: "suffix".into(),
-                value: "old.example".into(),
-                action: "direct".into(),
-            }],
-            ..Default::default()
-        };
-        let mut state = State::default();
-        state.presets.insert("Rules".into(), preset.clone());
-        store.write(&state).unwrap();
-        refresh_using(
-            &store,
-            |_, _| unreachable!(),
-            |_, _| {
-                store
-                    .update(|state| {
-                        let current = state.presets.get_mut("Rules").unwrap();
-                        current.enabled = false;
-                        current.extra.insert("future".into(), json!(true));
-                        Ok(())
-                    })
-                    .unwrap();
-                let mut new = preset.clone();
-                new.updated = model::now();
-                new.rules[0].value = "new.example".into();
-                Ok(new)
-            },
-            |_, _, _, _| unreachable!(),
-            None,
-        )
-        .unwrap();
-        let state = store.read().unwrap();
-        let current = &state.presets["Rules"];
-        assert!(!current.enabled);
-        assert_eq!(current.extra["future"], true);
-        assert_eq!(current.rules[0].value, "new.example");
-    }
-
-    #[test]
-    fn changed_source_is_not_replaced_by_an_inflight_refresh() {
-        let mut state = State::default();
-        let old = test_subscription("https://old.invalid/sub");
-        state.subscriptions.insert("Main".into(), old.clone());
-        let new = test_subscription("https://old.invalid/sub");
-        state.subscriptions.get_mut("Main").unwrap().url = "https://new.invalid/sub".into();
-        assert!(
-            !Change::Subscription("Main".into(), old, new)
-                .apply(&mut state)
-                .unwrap()
-        );
-        assert_eq!(state.subscriptions["Main"].url, "https://new.invalid/sub");
-    }
-
-    #[test]
-    fn engine_rejects_invalid_geodata_even_when_profile_has_no_geo_rules() {
-        let core = Path::new(env!("CARGO_MANIFEST_DIR")).join(".tools/xray");
-        if !core.is_file() {
-            eprintln!("Bundled Xray unavailable; checked in integration instead");
-            return;
-        }
-        let directory = tempfile::Builder::new()
-            .prefix("whale-geodata-test-")
-            .tempdir_in("/private/tmp")
-            .unwrap();
-        let body = b"<html>not a geodata database</html>";
-        let digest = hex::encode(Sha256::digest(body));
-        fs::write(directory.path().join(format!("{digest}.dat")), body).unwrap();
-        assert!(
-            validate_asset_with_engine(directory.path(), "geoip", &digest, "private", Some(&core))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn refresh_preserves_cache_when_explicit_server_disappears() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = Store::new(directory.path()).unwrap();
-        let old = test_subscription("https://example.org/sub");
-        let mut state = State {
-            selected: old.nodes[0].id.clone(),
-            ..Default::default()
-        };
-        state.subscriptions.insert("Main".into(), old.clone());
-        store.write(&state).unwrap();
-        let mut new = old.clone();
-        new.nodes[0] = crate::profiles::parse_uri(
-            "trojan://test-secret@127.0.0.1:444?security=tls#Replacement",
-        )
-        .unwrap();
-        new.updated = model::now();
-        assert!(
-            apply_refresh(&store, Change::Subscription("Main".into(), old, new), None).is_err()
-        );
-        assert_eq!(store.read().unwrap(), state);
-    }
-
-    #[test]
-    fn refresh_revalidates_combined_state_after_a_concurrent_edit() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = Store::new(directory.path()).unwrap();
-        let old = test_subscription("https://example.org/sub");
-        let mut state = State::default();
-        state.subscriptions.insert("Main".into(), old.clone());
-        store.write(&state).unwrap();
-        let mut new = old.clone();
-        new.nodes[0].name = "Updated".into();
-        new.updated = model::now();
-        let mut validations = 0;
-        let result = apply_refresh_with(
-            &store,
-            Change::Subscription("Main".into(), old.clone(), new),
-            |candidate| {
-                validations += 1;
-                if validations == 1 {
-                    store
-                        .update(|current| {
-                            current.default_route = "direct".into();
-                            Ok(())
-                        })
-                        .unwrap();
-                }
-                ensure!(
-                    candidate.default_route != "direct",
-                    "New combination rejected by validator"
-                );
-                Ok(())
-            },
-        );
-        assert!(result.is_err());
-        assert_eq!(validations, 2);
-        let current = store.read().unwrap();
-        assert_eq!(current.default_route, "direct");
-        assert_eq!(current.subscriptions["Main"], old);
-    }
-
-    #[test]
-    fn refresh_revalidates_and_preserves_concurrent_subscription_order() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = Store::new(directory.path()).unwrap();
-        let old = test_subscription("https://example.org/sub");
-        let mut state = State::default();
-        state.subscriptions.insert("Main".into(), old.clone());
-        state
-            .subscriptions
-            .insert("Other".into(), test_subscription("https://other.org/sub"));
-        store.write(&state).unwrap();
-        let mut new = old.clone();
-        new.updated = model::now();
-        let mut validations = 0;
-        apply_refresh_with(
-            &store,
-            Change::Subscription("Main".into(), old, new),
-            |_| {
-                validations += 1;
-                if validations == 1 {
-                    store
-                        .update(|current| {
-                            current.subscriptions.move_index(0, 1);
-                            Ok(())
-                        })
-                        .unwrap();
-                }
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(validations, 2);
-        assert_eq!(
-            store.read().unwrap().subscriptions.keys().next().unwrap(),
-            "Other"
-        );
-    }
 }

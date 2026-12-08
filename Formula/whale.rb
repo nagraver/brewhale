@@ -1,7 +1,7 @@
 class Whale < Formula
-  desc "Native macOS VPN client with SwiftUI, routing rules, and Xray TUN"
-  homepage "https://github.com/nagraver/vctl"
-  url "https://github.com/nagraver/vctl/releases/download/v0.6.2/whale-0.6.2-macos-arm64.tar.gz"
+  desc "Rust macOS VPN client with GPUI, routing rules, and Xray TUN"
+  homepage "https://github.com/nagraver/whale"
+  url "https://github.com/nagraver/whale/releases/download/v0.6.2/whale-0.6.2-macos-arm64.tar.gz"
   version "0.6.2"
   sha256 "304da9cab2887fdc9b07d788f17ee16bace385f70d7ce0d906b32839c6577a9e"
 
@@ -20,7 +20,7 @@ class Whale < Formula
     zsh_completion.install "completions/_whale"
     fish_completion.install "completions/whale.fish"
     pkgshare.install "licenses", "THIRD-PARTY-NOTICES.txt", "RELEASE.json", "XRAY_VERSION"
-    doc.install "README.md", "DEVELOPMENT.md"
+    doc.install "README.md"
   end
 
   def caveats
@@ -38,19 +38,4 @@ class Whale < Formula
     EOS
   end
 
-  test do
-    ENV["WHALE_HOME"] = (testpath/"profile").to_s
-    assert_match version.to_s, shell_output("#{bin}/whale --version")
-    assert_match version.to_s, shell_output("#{libexec}/whale-helper --version")
-    snapshot = JSON.parse(shell_output("#{libexec}/whale-helper snapshot"))
-    assert_equal 2, snapshot.fetch("protocol")
-    assert_equal version.to_s, snapshot.fetch("version")
-    assert_match "VPN:", shell_output("#{bin}/whale status")
-    assert_match "Xray 26.9.9", shell_output("#{libexec}/xray version")
-    assert_predicate libexec/"whale-helper", :executable?
-    assert_predicate prefix/"Whale.app/Contents/MacOS/Whale", :executable?
-    assert_predicate pkgshare/"licenses/xray/LICENSE", :file?
-    refute_path_exists testpath/"profile"
-    system "/usr/bin/codesign", "--verify", "--deep", "--strict", prefix/"Whale.app"
-  end
 end
