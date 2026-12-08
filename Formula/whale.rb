@@ -1,9 +1,9 @@
 class Whale < Formula
   desc "Rust macOS VPN client with GPUI, routing rules, and Xray TUN"
   homepage "https://github.com/nagraver/whale"
-  url "https://github.com/nagraver/whale/releases/download/v0.7.0/whale-0.7.0-macos-arm64.tar.gz"
-  version "0.7.0"
-  sha256 "00dc2e921defba1a474ad9eda87695cf013f1b5424a07aa67552742e5e0a804e"
+  url "https://github.com/nagraver/whale/releases/download/v0.7.1/whale-0.7.1-macos-arm64.tar.gz"
+  version "0.7.1"
+  sha256 "d97047b2945245e158682f3825425c689d9be9f4d249730a0af1dd11cbeac76f"
 
   depends_on arch: :arm64
   depends_on macos: :ventura
@@ -31,7 +31,7 @@ class Whale < Formula
       CLI commands: whale up, whale down, whale status.
       Settings remain in ~/.config/vctl, or WHALE_HOME when set.
       First connection requests macOS administrator approval to install the helper.
-      After upgrading, open Settings and install the updated system helper.
+      If Whale requests a helper upgrade, disconnect and install it in Settings.
       Before uninstalling, disconnect and choose Settings > Uninstall service.
 
       This Apple Silicon release is ad-hoc signed, not notarized by Apple.
