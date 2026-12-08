@@ -1,9 +1,9 @@
 class Whale < Formula
   desc "Rust macOS VPN client with GPUI, routing rules, and Xray TUN"
   homepage "https://github.com/nagraver/whale"
-  url "https://github.com/nagraver/whale/releases/download/v0.7.1/whale-0.7.1-macos-arm64.tar.gz"
-  version "0.7.1"
-  sha256 "d97047b2945245e158682f3825425c689d9be9f4d249730a0af1dd11cbeac76f"
+  url "https://github.com/nagraver/whale/releases/download/v0.7.2/whale-0.7.2-macos-arm64.tar.gz"
+  version "0.7.2"
+  sha256 "a828ce02393f0d7180d938bc29905d8d1a55202f6d30ca3a93f79636823de933"
 
   depends_on arch: :arm64
   depends_on macos: :ventura
