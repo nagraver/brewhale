@@ -1,5 +1,11 @@
-use gpui_kit::component::{Theme, ThemeMode, button::ButtonCustomVariant, scroll::ScrollbarMode};
-use gpui_kit::{App, Global, Hsla, Rgba, px, rgb, rgba};
+use gpui_kit::component::{
+    Sizable, Theme, ThemeMode,
+    button::ButtonCustomVariant,
+    menu::{PopupMenu, PopupMenuItem},
+    scroll::ScrollbarMode,
+    select::{Select, SelectState},
+};
+use gpui_kit::{App, Entity, Global, Hsla, Rgba, SharedString, div, prelude::*, px, rgb, rgba};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -58,15 +64,15 @@ impl Palette {
             elevated: rgb(0x303743).into(),
             element: rgb(0x2b313c).into(),
             hover: rgb(0x292f37).into(),
-            button_hover: rgb(0x3c5c58).into(),
-            selected: rgb(0x304e49).into(),
+            button_hover: rgb(0x385975).into(),
+            selected: rgb(0x2d475f).into(),
             border: rgb(0x3a4351).into(),
             border_variant: rgb(0x2c333e).into(),
             text: rgb(0xd9dfe8).into(),
             muted: rgb(0xa1aab8).into(),
             disabled: rgb(0x737d8c).into(),
-            accent: rgb(0x79d7c5).into(),
-            accent_text: rgb(0x102c27).into(),
+            accent: rgb(0x87cefa).into(),
+            accent_text: rgb(0x102a3e).into(),
             success: rgb(0x79d7c5).into(),
             success_bg: rgb(0x304e49).into(),
             error: rgb(0xf18b91).into(),
@@ -84,14 +90,14 @@ impl Palette {
             elevated: rgb(0xffffff).into(),
             element: rgb(0xedf0f4).into(),
             hover: rgb(0xe7ecef).into(),
-            button_hover: rgb(0xc8e5de).into(),
-            selected: rgb(0xd3eae4).into(),
+            button_hover: rgb(0xc5e2f5).into(),
+            selected: rgb(0xd8ecf9).into(),
             border: rgb(0xc2cad5).into(),
             border_variant: rgb(0xdbe1e9).into(),
             text: rgb(0x242b36).into(),
             muted: rgb(0x596574).into(),
             disabled: rgb(0x8a949f).into(),
-            accent: rgb(0x167466).into(),
+            accent: rgb(0x176caa).into(),
             accent_text: rgb(0xffffff).into(),
             success: rgb(0x167466).into(),
             success_bg: rgb(0xd3eae4).into(),
@@ -116,6 +122,42 @@ pub fn quiet_button(cx: &App) -> ButtonCustomVariant {
         .foreground(p.text)
         .hover(p.button_hover)
         .active(p.selected)
+}
+
+/// A shared trigger and list size for every setting that chooses a value.
+pub fn select_control(
+    state: &Entity<SelectState<Vec<SharedString>>>,
+    cx: &App,
+) -> Select<Vec<SharedString>> {
+    let p = palette(cx);
+    Select::new(state)
+        .large()
+        .h(px(44.))
+        .text_size(px(16.))
+        .px(px(14.))
+        .bg(p.element)
+        .border_color(p.border)
+        .rounded(px(CONTROL_RADIUS))
+        .menu_max_h(px(320.))
+}
+
+/// Action menus share the same readable spacing as value selectors.
+pub fn action_menu(menu: PopupMenu) -> PopupMenu {
+    menu.min_w(px(280.)).max_w(px(360.))
+}
+
+pub fn menu_item(label: &'static str, destructive: bool) -> PopupMenuItem {
+    PopupMenuItem::element(move |_, cx| {
+        div()
+            .flex()
+            .items_center()
+            .min_h(px(40.))
+            .px(px(6.))
+            .text_size(px(16.))
+            .when(destructive, |d| d.text_color(palette(cx).error))
+            .child(label)
+    })
+    .accessibility_label(label)
 }
 
 #[derive(Clone)]
@@ -608,12 +650,12 @@ fn apply_component_theme(theme: &mut Theme, p: Palette) {
     set!(p.muted.opacity(0.55); scrollbar_thumb);
     set!(p.border_variant; sidebar_border, title_bar_border, status_bar_border, table_row_border, chart_grid);
     set!(p.text; foreground, button_foreground, button_secondary_foreground, secondary_foreground,
-        accent_foreground, popover_foreground, group_box_foreground, sidebar_foreground,
+        popover_foreground, group_box_foreground, sidebar_foreground,
         sidebar_accent_foreground, sidebar_primary_foreground, tab_active_foreground, table_head_foreground,
         table_foot_foreground, switch_thumb);
     set!(p.muted; muted_foreground, tab_foreground, description_list_label_foreground, scrollbar_thumb_hover);
     set!(p.panel; description_list_label);
-    set!(p.accent; primary, button_primary, info, button_info, caret, ring, link, link_hover,
+    set!(p.accent; accent_foreground, primary, button_primary, info, button_info, caret, ring, link, link_hover,
         link_active, drag_border, list_active_border, table_active_border, list_highlight_foreground,
         progress_bar, slider_bar, slider_thumb);
     set!(p.accent_text; primary_foreground, button_primary_foreground, info_foreground, button_info_foreground);

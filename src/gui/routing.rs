@@ -35,45 +35,11 @@ fn match_name(kind: &str) -> &str {
 impl Whale {
     pub(super) fn routing(&self, snapshot: &Snapshot, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
-        let current_default = snapshot.default_route.clone();
-        let default_label = if current_default == "proxy" {
-            "Through VPN"
-        } else {
-            "Direct connection"
-        };
-        let view = cx.entity().downgrade();
-        let default_selector = control("default-route")
-            .accessibility_label(format!("Default route: {default_label}"))
-            .w(px(208.))
-            .child(
-                row()
-                    .w_full()
-                    .gap_2()
-                    .child(div().flex_1().child(default_label))
-                    .child(Icon::new(UiIcon::ChevronDown).size(px(16.))),
-            )
-            .disabled(self.busy.is_some())
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                for (action, label) in [("proxy", "Through VPN"), ("direct", "Direct connection")] {
-                    let view = view.clone();
-                    let selected = current_default == action;
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .checked(selected)
-                            .disabled(selected)
-                            .on_click(move |_, _, cx| {
-                                let _ = view.update(cx, |this, cx| {
-                                    this.command(
-                                        "Applying default route…",
-                                        vec!["default".into(), action.into()],
-                                        cx,
-                                    );
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
+        let default_selector = div().w(px(240.)).child(
+            theme::select_control(&self.default_route_select, cx)
+                .accessibility_label("Unmatched traffic route")
+                .disabled(self.busy.is_some()),
+        );
 
         let mut actions = vec!["direct", "proxy", "block"];
         for rule in &snapshot.rules {

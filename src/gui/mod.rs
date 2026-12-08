@@ -14,9 +14,9 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
-    menu::{DropdownMenu, PopupMenuItem},
+    menu::DropdownMenu,
     scroll::ScrollableElement,
-    select::{Select, SelectEvent, SelectState},
+    select::{SelectEvent, SelectState},
     *,
 };
 use gpui_kit::{prelude::*, *};
@@ -122,6 +122,7 @@ struct Whale {
     focus_modal: bool,
     themes: ThemeCatalog,
     theme_select: Entity<SelectState<Vec<SharedString>>>,
+    default_route_select: Entity<SelectState<Vec<SharedString>>>,
     _events: Vec<Subscription>,
     _poll: Task<()>,
 }
@@ -153,6 +154,17 @@ impl Whale {
             .collect::<Vec<_>>();
         let theme_select = cx
             .new(|cx| SelectState::new(theme_names, Some(IndexPath::new(theme_index)), window, cx));
+        let default_route_select = cx.new(|cx| {
+            SelectState::new(
+                vec![
+                    SharedString::from("Through VPN"),
+                    SharedString::from("Direct connection"),
+                ],
+                None,
+                window,
+                cx,
+            )
+        });
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search servers"));
@@ -174,6 +186,31 @@ impl Whale {
                             this.sync_theme_select(window, cx);
                         }
                         cx.notify();
+                    }
+                }
+            },
+        ));
+        events.push(cx.subscribe_in(
+            &default_route_select,
+            window,
+            |this, _, event: &SelectEvent<Vec<SharedString>>, _, cx| {
+                if let SelectEvent::Confirm(Some(label)) = event {
+                    let action = if label.as_ref() == "Through VPN" {
+                        "proxy"
+                    } else {
+                        "direct"
+                    };
+                    if this
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.default_route != action)
+                        && this.busy.is_none()
+                    {
+                        this.command(
+                            "Applying default route…",
+                            vec!["default".into(), action.into()],
+                            cx,
+                        );
                     }
                 }
             },
@@ -225,11 +262,29 @@ impl Whale {
             focus_modal: false,
             themes,
             theme_select,
+            default_route_select,
             _events: events,
             _poll: poll,
         };
         this.refresh();
         this
+    }
+    fn sync_default_route_select(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        let index = usize::from(snapshot.default_route != "proxy");
+        let label = if index == 0 {
+            "Through VPN"
+        } else {
+            "Direct connection"
+        };
+        self.default_route_select.update(cx, |select, cx| {
+            // Compare the committed value, not the keyboard cursor of an open list.
+            if select.selected_value().map(|value| value.as_ref()) != Some(label) {
+                select.set_selected_index(Some(IndexPath::new(index)), window, cx);
+            }
+        });
     }
     fn sync_theme_select(&self, window: &mut Window, cx: &mut Context<Self>) {
         let names = self
@@ -298,6 +353,7 @@ impl Whale {
                         match result {
                             Ok(value) => {
                                 self.snapshot = Some(*value);
+                                self.sync_default_route_select(window, cx);
                                 self.status_error = None;
                             }
                             Err(_) => {
@@ -320,6 +376,7 @@ impl Whale {
                             self.refresh();
                         }
                         Err(error) => {
+                            self.sync_default_route_select(window, cx);
                             if close_editor && let Some(editor) = &self.editor {
                                 editor.update(cx, |editor, cx| {
                                     editor.set_saving(false, cx);
@@ -566,10 +623,11 @@ impl Whale {
             .custom(theme::quiet_button(cx))
             .tooltip("Manage subscription")
             .disabled(self.busy.is_some())
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let mut menu = theme::action_menu(menu);
                 let info_view = view.clone();
                 let info_key = key.clone();
-                menu = menu.item(PopupMenuItem::new("Subscription details").on_click(
+                menu = menu.item(theme::menu_item("Subscription details", false).on_click(
                     move |_, _, cx| {
                         let _ = info_view.update(cx, |this, cx| {
                             this.subscription_details = Some(info_key.clone());
@@ -581,7 +639,7 @@ impl Whale {
                 let display_view = view.clone();
                 menu = menu
                     .item(
-                        PopupMenuItem::new("Display options…").on_click(move |_, _, cx| {
+                        theme::menu_item("Display options…", false).on_click(move |_, _, cx| {
                             let _ = display_view.update(cx, |this, cx| {
                                 this.display_options_open = true;
                                 this.display_save_error = None;
@@ -596,7 +654,7 @@ impl Whale {
                     ("Copy subscription link", Work::Copy(key.clone())),
                 ] {
                     let view = view.clone();
-                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                    menu = menu.item(theme::menu_item(label, false).on_click(move |_, _, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.work("Loading…", work.clone(), false, cx)
                         });
@@ -606,7 +664,7 @@ impl Whale {
                 let key = key.clone();
                 let name = name.clone();
                 menu.separator()
-                    .item(PopupMenuItem::new("Remove subscription").danger().on_click(
+                    .item(theme::menu_item("Remove subscription", true).on_click(
                         move |_, _, cx| {
                             let _ = view.update(cx, |this, cx| {
                                 this.confirm(
@@ -1197,10 +1255,7 @@ impl Whale {
                     .gap_2()
                     .child(
                         div().w(px(320.)).child(
-                            Select::new(&self.theme_select)
-                                .large()
-                                .h(px(42.))
-                                .text_size(px(16.))
+                            theme::select_control(&self.theme_select, cx)
                                 .accessibility_label("Theme")
                                 .title_prefix("Theme: "),
                         ),
@@ -1489,12 +1544,7 @@ impl Render for Whale {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
-                this.confirmation = None;
-                this.details = None;
-                this.subscription_details = None;
-                this.display_options_open = false;
-                window.focus(&this.focus, cx);
-                cx.notify();
+                this.dismiss_overlay(window, cx);
             }))
             .relative()
             .size_full()
@@ -1515,19 +1565,20 @@ impl Render for Whale {
                     .child(row().flex_1().min_h_0().child(sidebar).child(main)),
             );
         if let Some(editor) = &self.editor {
-            root = root.child(overlay(cx).child(editor.clone()));
+            root = root.child(self.overlay(cx).child(editor.clone()));
         }
         if let Some(confirm) = &self.confirmation {
             let title = confirm.title.clone();
             let message = confirm.message.clone();
             root = root.child(
-                overlay(cx)
+                self.overlay(cx)
                     .id("confirmation-overlay")
                     .key_context("WhaleModal")
                     .track_focus(&self.modal_focus)
                     .focus_trap("confirmation-trap", &self.modal_focus)
                     .child(
                         card(cx)
+                            .occlude()
                             .w(px(560.))
                             .rounded(px(DIALOG_RADIUS))
                             .p(px(24.))
@@ -1572,13 +1623,14 @@ impl Render for Whale {
         }
         if let Some(details) = &self.details {
             root = root.child(
-                overlay(cx)
+                self.overlay(cx)
                     .id("details-overlay")
                     .key_context("WhaleModal")
                     .track_focus(&self.modal_focus)
                     .focus_trap("details-trap", &self.modal_focus)
                     .child(
                         card(cx)
+                            .occlude()
                             .w(px(620.))
                             .rounded(px(DIALOG_RADIUS))
                             .bg(colors.elevated)
@@ -1608,36 +1660,91 @@ impl Render for Whale {
         }
         if let Some(key) = &self.subscription_details {
             root = root.child(
-                overlay(cx)
+                self.overlay(cx)
                     .id("subscription-information-overlay")
                     .key_context("WhaleModal")
                     .track_focus(&self.modal_focus)
                     .focus_trap("subscription-information-trap", &self.modal_focus)
-                    .child(self.subscription_information(key, window, cx)),
+                    .child(
+                        div()
+                            .occlude()
+                            .child(self.subscription_information(key, window, cx)),
+                    ),
             );
         }
         if self.display_options_open {
             root = root.child(
-                overlay(cx)
+                self.overlay(cx)
                     .id("subscription-options-overlay")
                     .key_context("WhaleModal")
                     .track_focus(&self.modal_focus)
                     .focus_trap("subscription-options-trap", &self.modal_focus)
-                    .child(self.subscription_display_options(window, cx)),
+                    .child(
+                        div()
+                            .occlude()
+                            .child(self.subscription_display_options(window, cx)),
+                    ),
             );
         }
         root
     }
 }
-fn overlay(cx: &App) -> Div {
-    div()
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(palette(cx).overlay)
-        .occlude()
+impl Whale {
+    fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        if let Some(editor) = self.editor.clone() {
+            editor.update(cx, |editor, cx| editor.dismiss(window, cx));
+            return;
+        }
+        // Close only the uppermost layer; display options may sit over subscription details.
+        if self.display_options_open {
+            self.display_options_open = false;
+        } else if self.subscription_details.is_some() {
+            self.subscription_details = None;
+        } else if self.details.is_some() {
+            self.details = None;
+        } else {
+            self.confirmation = None;
+        }
+        let modal_open = self.subscription_details.is_some()
+            || self.details.is_some()
+            || self.confirmation.is_some();
+        window.focus(
+            if modal_open {
+                &self.modal_focus
+            } else {
+                &self.focus
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn overlay(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(palette(cx).overlay)
+            .occlude()
+            .child(
+                div()
+                    .id("modal-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.dismiss_overlay(window, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+    }
 }
 fn open_main(cx: &mut App) {
     let backend = match Backend::new() {

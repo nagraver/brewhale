@@ -1,12 +1,12 @@
 use super::models::{Asset, Snapshot, SubscriptionDetails};
-use super::theme::{CONTROL_RADIUS, DIALOG_RADIUS, palette};
+use super::theme::{CONTROL_RADIUS, DIALOG_RADIUS, palette, select_control};
 use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::{
     Disableable, IndexPath, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     scroll::ScrollableElement,
-    select::{Select, SelectEvent, SelectState},
+    select::{SelectEvent, SelectState},
 };
 use gpui_kit::{prelude::*, *};
 
@@ -286,6 +286,10 @@ impl Editor {
         cx.emit(EditorEvent::Cancel);
     }
 
+    pub(super) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel(window, cx);
+    }
+
     fn asset<'a>(snapshot: &'a Snapshot, key: &str) -> Option<&'a Asset> {
         snapshot.geodata.as_ref().and_then(|assets| assets.get(key))
     }
@@ -520,12 +524,8 @@ impl Editor {
             .w_full()
             .child(Self::label(title, cx))
             .child(
-                Select::new(state)
+                select_control(state, cx)
                     .accessibility_label(title)
-                    .large()
-                    .h(px(42.))
-                    .px(px(12.))
-                    .text_size(px(16.))
                     .disabled(self.saving)
                     .w_full(),
             )
@@ -708,6 +708,7 @@ impl Render for Editor {
             .border_color(colors.border)
             .shadow_md()
             .overflow_hidden()
+            .occlude()
             .child(
                 div()
                     .flex_shrink_0()
