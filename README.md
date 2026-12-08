@@ -34,7 +34,8 @@ open "$(brew --prefix nagraver/whale/whale)/Whale.app"
 Кнопки **Show all / Hide all** включают или скрывают все поля сразу.
 
 При первой настройке macOS запросит права администратора для установки системного
-помощника. После обновления приложения обновите помощника в **Settings**.
+помощника. Обновляйте помощника в **Settings**, если приложение сообщает, что
+установленная служба несовместима, или релиз содержит изменения самой службы.
 Закрытие окна не отключает VPN: для этого нажмите **Disconnect**.
 **⌘M** сворачивает окно, **⌘H** скрывает Whale, **⌘W** закрывает окно.
 **⌘,** открывает настройки. Ход подключения и других операций виден в верхней
@@ -80,12 +81,13 @@ Whale использует интерфейсные цвета из
 
 Единая палитра и соответствие цветов компонентам находятся в `src/gui/theme.rs`.
 Базовая тёмная палитра: фон `#1e222a`, панели `#252a33`, поверхности `#2d333e`,
-текст `#d9dfe8`, вторичный текст `#a1aab8`, голубой акцент `#87cefa`, успех `#79d7c5`,
+текст `#d9dfe8`, вторичный текст `#a1aab8`, светлый мятный акцент `#b2f3df`, успех `#79d7c5`,
 ошибка `#f18b91`. Кнопки, формы, выпадающие списки и состояния используют эти роли.
-Выбранные элементы используют приглушённый голубой фон `#2d475f`, наведение
-на кнопки — `#385975`; подсветка целой строки остаётся мягкой.
+Выбранные элементы используют приглушённый мятный фон `#344c46`, наведение
+на кнопки — `#44635a`; подсветка целой строки остаётся мягкой.
 
-Выпадающие списки используют единые крупные поля и пункты. Меню и диалоги
+Выпадающие списки используют единые крупные поля и пункты, плавно открываются
+и закрываются. Меню и диалоги
 закрываются нажатием снаружи или Escape; закрытие редактора отменяет несохранённый ввод.
 
 Выбранная тема хранится в `ui.json`, импортированные файлы — в `themes/` внутри
@@ -156,3 +158,111 @@ open "$(brew --prefix local/whale/whale)/Whale.app"
 Формула в исходниках ссылается на опубликованный архив соответствующего релиза.
 Публикация нового архива и изменение публичной формулы выполняются вручную,
 только когда это необходимо. В проекте нет GitHub Actions или автопубликации.
+
+
+## Ручной выпуск релиза и обновление формулы
+
+Ниже пример для `0.7.2`; каждый следующий релиз получает новый номер.
+Уже опубликованные архивы и теги не заменяйте. Все команды выполняются вручную
+из корня репозитория. Сначала публикуется архив, затем формула: пока архив не доступен,
+пользователи Homebrew продолжают получать предыдущий рабочий релиз.
+
+1. Подготовьте версию и проверьте приложение. Поменяйте номер в `VERSION` и
+   `[package].version` в `Cargo.toml`. Обновите запись Whale в `Cargo.lock`
+   обычной проверкой Cargo, затем соберите архив:
+
+   ```sh
+   release_version=0.7.2
+   release_tag="v$release_version"
+   release_archive="whale-$release_version-macos-arm64.tar.gz"
+   MACOSX_DEPLOYMENT_TARGET=13.0 cargo check --offline --features gui
+   cargo fmt --all -- --check
+   MACOSX_DEPLOYMENT_TARGET=13.0 cargo clippy --locked --all-targets --features gui -- -D warnings
+   make package
+   open dist/Whale.app
+   ```
+
+   Проверьте изменённые экраны и команды. `make package` уже проверяет версии,
+   подпись приложения, архитектуру и контрольную сумму Xray. Не перестраивайте
+   архив после вычисления его суммы и загрузки в релиз.
+
+2. Зафиксируйте проверенные изменения приложения; `Formula/whale.rb` пока оставьте
+   на предыдущем релизе. Посмотрите `git status` и содержимое коммита, затем
+   отправьте код и тег:
+
+   ```sh
+   git status --short
+   git add -A
+   git diff --cached --stat
+   git commit -m "Release Whale $release_version"
+   git push origin main
+   git tag -a "$release_tag" -m "Whale $release_version"
+   git push origin "$release_tag"
+   ```
+
+3. Создайте описание изменений в `/tmp/whale-release-notes.md`. Для публикации
+   через GitHub CLI установите `gh` (`brew install gh`), проверьте `gh auth status`;
+   если вход ещё не выполнен, используйте `gh auth login --web`. Создайте черновик
+   с обоими файлами из `dist`:
+
+   ```sh
+   gh release create "$release_tag" \
+     "dist/$release_archive" "dist/$release_archive.sha256" \
+     --repo nagraver/whale --verify-tag --draft \
+     --title "Whale $release_version" --notes-file /tmp/whale-release-notes.md
+   gh release view "$release_tag" --repo nagraver/whale --web
+   ```
+
+   Убедитесь, что описание и оба вложения присутствуют. `--verify-tag` привязывает
+   выпуск к уже отправленному тегу, а `--draft` оставляет его неопубликованным.
+   См. [команду создания релиза](https://cli.github.com/manual/gh_release_create).
+
+4. Опубликуйте черновик и проверьте скачивание архива по публичной ссылке:
+
+   ```sh
+   gh release edit "$release_tag" --repo nagraver/whale --draft=false --latest
+   release_check_dir=$(mktemp -d)
+   curl --fail --location \
+     "https://github.com/nagraver/whale/releases/download/$release_tag/$release_archive" \
+     --output "$release_check_dir/$release_archive"
+   cmp "dist/$release_archive" "$release_check_dir/$release_archive"
+   ```
+
+   `cmp` завершается без вывода, если опубликованный файл совпадает с проверенной
+   сборкой. См. [публикацию черновика](https://cli.github.com/manual/gh_release_edit).
+
+5. Теперь обновите три поля в `Formula/whale.rb`: `version`, `url` и `sha256`.
+   Для примера выше версия — `0.7.2`, ссылка —
+   `https://github.com/nagraver/whale/releases/download/v0.7.2/whale-0.7.2-macos-arm64.tar.gz`,
+   сумма — первые 64 символа из `dist/whale-0.7.2-macos-arm64.tar.gz.sha256`.
+   Отправьте формулу отдельным коммитом:
+
+   ```sh
+   cat "dist/$release_archive.sha256"
+   ruby -c Formula/whale.rb
+   git diff --check
+   git add Formula/whale.rb
+   git commit -m "Update Homebrew formula to $release_version"
+   git push origin main
+   ```
+
+   Формула живёт в этом же репозитории; отдельный репозиторий Homebrew и workflow
+   не нужны. Тег релиза остаётся на коммите приложения, а формула обновляется в `main`.
+
+6. Закройте интерфейс Whale через **⌘Q**, обновите установленный пакет и откройте его:
+
+   ```sh
+   brew update
+   brew upgrade --formula nagraver/whale/whale
+   whale --version
+   open "$(brew --prefix nagraver/whale/whale)/Whale.app"
+   whale status
+   ```
+
+   Для существующей установки из `nagraver/vctl` используйте `nagraver/vctl/whale`
+   вместо `nagraver/whale/whale` в обеих командах. `upgrade` устанавливает новую
+   версию; `reinstall` нужен только для повторной установки той же версии.
+
+Обновление интерфейса само по себе не требует перезапуска совместимого системного
+помощника. Если релиз меняет службу или её протокол, отключите VPN старой версией,
+обновите пакет, выберите **Settings → Install helper** и подключитесь снова.

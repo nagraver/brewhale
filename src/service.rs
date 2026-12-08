@@ -42,7 +42,8 @@ fn decode_request(body: &[u8]) -> Result<Request> {
         bail!("Control request exceeds limit")
     }
     let request: Request = serde_json::from_slice(body).context("Unsupported control request")?;
-    if request.protocol != crate::PROTOCOL_VERSION || request.version != crate::VERSION {
+    if request.protocol != crate::PROTOCOL_VERSION || request.version != crate::HELPER_WIRE_VERSION
+    {
         bail!("System helper upgrade required")
     }
     if !matches!(
@@ -304,7 +305,7 @@ fn exchange(profile: &Path, uid: u32, action: &str) -> Result<Value> {
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     let request = Request {
         protocol: crate::PROTOCOL_VERSION,
-        version: crate::VERSION.into(),
+        version: crate::HELPER_WIRE_VERSION.into(),
         action: action.into(),
     };
     serde_json::to_writer(&mut stream, &request)?;
@@ -313,7 +314,7 @@ fn exchange(profile: &Path, uid: u32, action: &str) -> Result<Value> {
     let reply: Reply = serde_json::from_slice(&bytes).map_err(|_| {
         anyhow::anyhow!("System helper upgrade required; approve installation in Whale")
     })?;
-    if reply.protocol != crate::PROTOCOL_VERSION || reply.version != crate::VERSION {
+    if reply.protocol != crate::PROTOCOL_VERSION || reply.version != crate::HELPER_WIRE_VERSION {
         bail!("System helper upgrade required; approve installation in Whale")
     }
     if let Some(error) = reply.error {
@@ -325,7 +326,7 @@ pub fn controller_call(profile: &Path, action: &str) -> Result<Value> {
     // Validate locally, too: unsupported actions must never start installation or a connection.
     decode_request(&serde_json::to_vec(&Request {
         protocol: crate::PROTOCOL_VERSION,
-        version: crate::VERSION.into(),
+        version: crate::HELPER_WIRE_VERSION.into(),
         action: action.into(),
     })?)?;
     let profile = canonical(profile)?;
@@ -1120,7 +1121,7 @@ pub fn serve_controller(profile: &Path, core: &Path, uid: u32) -> Result<()> {
                     };
                     let reply = Reply {
                         protocol: crate::PROTOCOL_VERSION,
-                        version: crate::VERSION.into(),
+                        version: crate::HELPER_WIRE_VERSION.into(),
                         result,
                         error,
                     };

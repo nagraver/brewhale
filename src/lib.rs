@@ -12,3 +12,6 @@ pub mod store;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PROTOCOL_VERSION: u32 = 2;
+/// Compatibility label for the protocol-2 envelope, independent of UI/package releases.
+/// Keep this stable while the wire contract remains compatible with the 0.7.0 helper.
+pub const HELPER_WIRE_VERSION: &str = "0.7.0";

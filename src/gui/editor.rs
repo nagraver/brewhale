@@ -1,3 +1,4 @@
+use super::dropdown::{SelectEvent, SelectState};
 use super::models::{Asset, Snapshot, SubscriptionDetails};
 use super::theme::{CONTROL_RADIUS, DIALOG_RADIUS, palette, select_control};
 use gpui_kit::base::FocusTrapElement;
@@ -6,7 +7,6 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     scroll::ScrollableElement,
-    select::{SelectEvent, SelectState},
 };
 use gpui_kit::{prelude::*, *};
 

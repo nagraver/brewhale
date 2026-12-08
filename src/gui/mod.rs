@@ -1,5 +1,6 @@
 mod backend;
 mod display_options;
+mod dropdown;
 mod editor;
 mod models;
 mod routing;
@@ -7,6 +8,7 @@ mod subscription_info;
 mod theme;
 
 use backend::Backend;
+use dropdown::{ActionItem, ActionMenu, SelectEvent, SelectState};
 use editor::{Editor, EditorEvent, EditorKind};
 use gpui_kit::assets::IconName as UiIcon;
 use gpui_kit::base::FocusTrapElement;
@@ -14,9 +16,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
-    menu::DropdownMenu,
     scroll::ScrollableElement,
-    select::{SelectEvent, SelectState},
     *,
 };
 use gpui_kit::{prelude::*, *};
@@ -617,74 +617,62 @@ impl Whale {
     }
     fn subscription_menu(&self, key: String, name: String, cx: &mut Context<Self>) -> AnyElement {
         let view = cx.entity().downgrade();
-        control(SharedString::from(format!("subscription-menu-{key}")))
-            .icon(UiIcon::Ellipsis)
-            .w(px(40.))
-            .custom(theme::quiet_button(cx))
-            .tooltip("Manage subscription")
-            .disabled(self.busy.is_some())
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                let mut menu = theme::action_menu(menu);
-                let info_view = view.clone();
-                let info_key = key.clone();
-                menu = menu.item(theme::menu_item("Subscription details", false).on_click(
-                    move |_, _, cx| {
-                        let _ = info_view.update(cx, |this, cx| {
-                            this.subscription_details = Some(info_key.clone());
-                            this.focus_modal = true;
-                            cx.notify();
-                        });
-                    },
-                ));
-                let display_view = view.clone();
-                menu = menu
-                    .item(
-                        theme::menu_item("Display options…", false).on_click(move |_, _, cx| {
-                            let _ = display_view.update(cx, |this, cx| {
-                                this.display_options_open = true;
-                                this.display_save_error = None;
-                                this.focus_modal = true;
-                                cx.notify();
-                            });
-                        }),
-                    )
-                    .separator();
-                for (label, work) in [
-                    ("Edit subscription", Work::Edit(key.clone())),
-                    ("Copy subscription link", Work::Copy(key.clone())),
-                ] {
-                    let view = view.clone();
-                    menu = menu.item(theme::menu_item(label, false).on_click(move |_, _, cx| {
+        let info_view = view.clone();
+        let info_key = key.clone();
+        let mut menu = ActionMenu::new(
+            SharedString::from(format!("subscription-menu-{key}")),
+            "Manage subscription",
+        )
+        .disabled(self.busy.is_some())
+        .item(
+            ActionItem::new("Subscription details").on_click(move |_, cx| {
+                let _ = info_view.update(cx, |this, cx| {
+                    this.subscription_details = Some(info_key.clone());
+                    this.focus_modal = true;
+                    cx.notify();
+                });
+            }),
+        );
+        let display_view = view.clone();
+        menu = menu
+            .item(ActionItem::new("Display options…").on_click(move |_, cx| {
+                let _ = display_view.update(cx, |this, cx| {
+                    this.display_options_open = true;
+                    this.display_save_error = None;
+                    this.focus_modal = true;
+                    cx.notify();
+                });
+            }))
+            .separator();
+        for (label, work) in [
+            ("Edit subscription", Work::Edit(key.clone())),
+            ("Copy subscription link", Work::Copy(key.clone())),
+        ] {
+            let view = view.clone();
+            menu = menu.item(ActionItem::new(label).on_click(move |_, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.work("Loading…", work.clone(), false, cx)
+                });
+            }));
+        }
+        menu.separator()
+            .item(
+                ActionItem::new("Remove subscription")
+                    .danger()
+                    .on_click(move |_, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.work("Loading…", work.clone(), false, cx)
+                            this.confirm(
+                                "Remove subscription".into(),
+                                format!("Remove {name} and its servers?"),
+                                Work::Command(
+                                    vec!["sub".into(), "remove".into(), "--".into(), key.clone()],
+                                    None,
+                                ),
+                                cx,
+                            );
                         });
-                    }));
-                }
-                let view = view.clone();
-                let key = key.clone();
-                let name = name.clone();
-                menu.separator()
-                    .item(theme::menu_item("Remove subscription", true).on_click(
-                        move |_, _, cx| {
-                            let _ = view.update(cx, |this, cx| {
-                                this.confirm(
-                                    "Remove subscription".into(),
-                                    format!("Remove {name} and its servers?"),
-                                    Work::Command(
-                                        vec![
-                                            "sub".into(),
-                                            "remove".into(),
-                                            "--".into(),
-                                            key.clone(),
-                                        ],
-                                        None,
-                                    ),
-                                    cx,
-                                )
-                            });
-                        },
-                    ))
-            })
+                    }),
+            )
             .into_any_element()
     }
     fn servers(&self, s: &Snapshot, cx: &mut Context<Self>) -> AnyElement {
