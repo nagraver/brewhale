@@ -1,9 +1,9 @@
 class Brewhale < Formula
   desc "Rust macOS VPN client with GPUI, routing rules, and Xray TUN"
   homepage "https://github.com/nagraver/brewhale"
-  url "https://github.com/nagraver/brewhale/releases/download/v0.7.6/brewhale-0.7.6-macos-arm64.tar.gz"
-  version "0.7.6"
-  sha256 "b7858d3e0acdaa2832f1de02d9356c657d0447e2b62517c9e2f7018b263603dd"
+  url "https://github.com/nagraver/brewhale/releases/download/v0.7.7/brewhale-0.7.7-macos-arm64.tar.gz"
+  version "0.7.7"
+  sha256 "50af3282249fe92797a958cbe7a13f0f80de40168e701fe09c2a578b6c381a94"
 
   depends_on arch: :arm64
   depends_on macos: :ventura
