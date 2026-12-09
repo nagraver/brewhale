@@ -607,11 +607,7 @@ impl Brewhale {
         control(SharedString::from(format!("select-{id}")), cx)
             .label(if selected { "Selected" } else { "Select" })
             .w(px(112.))
-            .selected(selected)
-            .when(selected && self.busy.is_none(), |b| {
-                b.bg(palette(cx).selected)
-                    .text_color(palette(cx).selected_text())
-            })
+            .selected_style(selected, cx)
             .disabled_style(self.busy.is_some(), cx)
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !selected {
@@ -698,7 +694,7 @@ impl Brewhale {
                     .child(self.button("connect", if can_disconnect { "Disconnect" } else { "Connect" },
                         Work::Tunnel(if can_disconnect { "down" } else { "up" }.into()), cx)
                         .w(px(160.)).h(px(48.))
-                        .when(!can_disconnect, |b| b.primary().text_color(colors.accent_text))
+                        .when(!can_disconnect, |b| theme::primary_button(b, cx))
                         .disabled_style(self.busy.is_some() || stopping || (!can_disconnect && (s.nodes.is_empty() || self.status_error.is_some())), cx))))
             .when_some(s.tun.error.clone().filter(|s| !s.is_empty()), |d, error| {
                 d.child(div().text_size(px(14.)).text_color(colors.warning).child(error))
@@ -1016,14 +1012,8 @@ impl Brewhale {
                                 cx,
                             )
                             .w(px(112.))
-                            .selected(preset.enabled)
-                            .when(
-                                preset.enabled && self.busy.is_none(),
-                                |b| {
-                                    b.bg(palette(cx).selected)
-                                        .text_color(palette(cx).selected_text())
-                                },
-                            ),
+                            .selected_style(preset.enabled, cx)
+                            .disabled_style(self.busy.is_some(), cx),
                         )
                         .child(
                             column().flex_1().gap_1().child(preset.name.clone()).child(
@@ -1397,12 +1387,8 @@ impl Render for Brewhale {
                     .w_full()
                     .h(px(44.))
                     .justify_start()
-                    .selected(self.page == page)
-                    .when(self.page == page, |b| {
-                        b.bg(palette(cx).selected)
-                            .text_color(palette(cx).selected_text())
-                            .font_weight(FontWeight::MEDIUM)
-                    })
+                    .selected_style(self.page == page, cx)
+                    .when(self.page == page, |b| b.font_weight(FontWeight::MEDIUM))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.page = page;
                         cx.notify();
@@ -1607,6 +1593,9 @@ impl Render for Brewhale {
                                             .label(title)
                                             .danger()
                                             .text_color(cx.theme().danger_foreground)
+                                            .map(|b| {
+                                                theme::focus_button(b, cx.theme().danger_foreground)
+                                            })
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 if let Some(confirm) = this.confirmation.take() {
                                                     window.focus(&this.focus, cx);

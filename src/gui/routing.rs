@@ -72,10 +72,7 @@ impl Brewhale {
                     .accessibility_label(format!("{} rules: {count}", route_name(&action)))
                     .label(format!("{}  {count}", route_name(&action)))
                     .w(px(112.))
-                    .selected(selected)
-                    .when(selected, |b| {
-                        b.bg(colors.selected).text_color(colors.selected_text())
-                    })
+                    .selected_style(selected, cx)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.routing_action = Some(action.clone());
                         cx.notify();

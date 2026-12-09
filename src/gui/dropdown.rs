@@ -5,7 +5,6 @@ use super::theme::{self, ButtonStateExt, CONTROL_RADIUS, palette};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{
     Align, ElementExt, POPUP_PRIORITY, Placement, Positioner, Presence, Select as BaseSelect,
-    Selectable,
     actions::{Cancel, Confirm, SelectDown, SelectUp},
     motion::Transition,
 };
@@ -18,6 +17,20 @@ use std::{rc::Rc, time::Duration};
 const MOTION: Duration = Duration::from_millis(150);
 const ROW_HEIGHT: f32 = 42.;
 type ActionHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+
+// A keyboard cursor uses an inset text-colored line. Selection stays on the
+// outside accent outline, so both states remain visible at the same time.
+fn focus_outline(radius: f32, color: Hsla) -> Div {
+    div()
+        .absolute()
+        .top(px(4.))
+        .left(px(4.))
+        .right(px(4.))
+        .bottom(px(4.))
+        .rounded(px(radius - 4.))
+        .border_1()
+        .border_color(color)
+}
 
 pub trait SelectItems: 'static {
     type Value;
@@ -41,6 +54,7 @@ pub struct SelectState<D: SelectItems> {
     items: D,
     selected: Option<usize>,
     cursor: usize,
+    hovered: Option<usize>,
     open: bool,
     focus: FocusHandle,
     menu_focus: FocusHandle,
@@ -67,6 +81,8 @@ impl SelectState<Vec<SharedString>> {
         let focus = cx.focus_handle();
         let menu_focus = cx.focus_handle();
         let focus_events = vec![
+            cx.on_focus(&focus, window, |_, _, cx| cx.notify()),
+            cx.on_focus(&menu_focus, window, |_, _, cx| cx.notify()),
             cx.on_blur(&focus, window, |this, window, cx| this.blur(window, cx)),
             cx.on_blur(&menu_focus, window, |this, window, cx| {
                 this.blur(window, cx)
@@ -77,6 +93,7 @@ impl SelectState<Vec<SharedString>> {
             items,
             selected,
             cursor: selected.unwrap_or(0),
+            hovered: None,
             open: false,
             focus,
             menu_focus,
@@ -113,8 +130,8 @@ impl SelectState<Vec<SharedString>> {
     fn blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.open && !self.focus.is_focused(window) && !self.menu_focus.is_focused(window) {
             self.open = false;
-            cx.notify();
         }
+        cx.notify();
     }
     fn set_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if open && (self.options.disabled || self.pending_action.is_some() || self.items.is_empty())
@@ -125,6 +142,7 @@ impl SelectState<Vec<SharedString>> {
             return;
         }
         self.open = open;
+        self.hovered = None;
         if open {
             self.cursor = self.selected.unwrap_or(0);
             self.scroll.scroll_to_item(self.cursor);
@@ -165,9 +183,10 @@ impl SelectState<Vec<SharedString>> {
         }
         cx.notify();
     }
-    fn surface(&self, progress: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn surface(&self, progress: f32, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let is_action = self.actions.is_some();
+        let keyboard = self.menu_focus.is_focused(window) && window.last_input_was_keyboard();
         let mut list = div()
             .id("dropdown-items")
             .flex()
@@ -178,7 +197,13 @@ impl SelectState<Vec<SharedString>> {
             .track_scroll(&self.scroll);
         for (index, label) in self.items.iter().enumerate() {
             let item = self.actions.as_ref().and_then(|items| items.get(index));
-            let highlighted = self.cursor == index;
+            let current = self.cursor == index;
+            let keyboard_focused = current && keyboard;
+            let highlighted = if keyboard {
+                current
+            } else {
+                self.hovered == Some(index)
+            };
             let checked = !is_action && self.selected == Some(index);
             let destructive = item.is_some_and(|item| item.destructive);
             let option = div()
@@ -190,32 +215,47 @@ impl SelectState<Vec<SharedString>> {
                 })
                 .aria_label(label.clone())
                 .aria_selected(checked)
-                .when(highlighted, |d| d.aria_active_descendant())
+                .when(current, |d| d.aria_active_descendant())
                 .h(px(ROW_HEIGHT))
                 .flex_shrink_0()
                 .flex()
+                .relative()
                 .items_center()
                 .gap_2()
                 .px(px(10.))
                 .rounded(px(8.))
+                // Reserve the outline in every state, keeping labels aligned.
+                .border_2()
+                .border_color(if checked {
+                    colors.accent
+                } else {
+                    colors.accent.opacity(0.)
+                })
                 .text_size(px(16.))
                 .text_color(if destructive {
                     colors.error
-                } else if highlighted || checked {
-                    colors.selected_text()
                 } else {
                     colors.text
                 })
-                .when(highlighted || checked, |d| {
+                .when(highlighted, |d| {
                     d.bg(if destructive {
                         colors.error_bg
                     } else {
-                        colors.selected
+                        colors.hover
                     })
                 })
-                .on_hover(cx.listener(move |this, hovered, _, cx| {
-                    if *hovered && this.open {
-                        this.cursor = index;
+                .on_hover(cx.listener(move |this, hovered, window, cx| {
+                    if this.open {
+                        if *hovered {
+                            this.hovered = Some(index);
+                            // Keyboard scrolling can move rows under a stationary
+                            // pointer; those hover events must not steal its cursor.
+                            if !window.last_input_was_keyboard() {
+                                this.cursor = index;
+                            }
+                        } else if this.hovered == Some(index) {
+                            this.hovered = None;
+                        }
                         cx.notify();
                     }
                 }))
@@ -234,7 +274,10 @@ impl SelectState<Vec<SharedString>> {
                 )
                 .child(div().w(px(18.)).when(checked, |d| {
                     d.child(Icon::new(IconName::Check).size(px(16.)))
-                }));
+                }))
+                .when(keyboard_focused, |d| {
+                    d.child(focus_outline(8., colors.text))
+                });
             // One direct child per option keeps keyboard scrolling indexed
             // correctly even when an action has a separator above it.
             list = list.child(
@@ -341,10 +384,7 @@ impl Render for SelectState<Vec<SharedString>> {
                 .h(px(40.))
                 .rounded(px(CONTROL_RADIUS))
                 .map(|b| theme::quiet_button(b, cx))
-                .selected(self.open)
-                .when(self.open && !disabled, |b| {
-                    b.text_color(colors.selected_text())
-                })
+                .selected_style(self.open, cx)
                 .disabled_style(disabled, cx)
                 .track_focus(&self.focus)
                 .on_click(cx.listener(|this, _, window, cx| this.set_open(!this.open, window, cx)))
@@ -355,12 +395,13 @@ impl Render for SelectState<Vec<SharedString>> {
                 .h(px(44.))
                 .w_full()
                 .flex()
+                .relative()
                 .items_center()
                 .gap_2()
                 .px(px(14.))
                 .rounded(px(CONTROL_RADIUS))
                 .bg(colors.element)
-                .border_1()
+                .border_2()
                 .border_color(if self.open {
                     colors.accent
                 } else {
@@ -369,12 +410,10 @@ impl Render for SelectState<Vec<SharedString>> {
                 .text_size(px(16.))
                 .text_color(colors.text)
                 .refine_style(&self.options.style)
-                .when(self.open || self.focus.is_focused(window), |d| {
-                    d.border_color(colors.accent)
-                })
+                .when(self.open, |d| d.border_color(colors.accent))
                 .when(disabled, |d| d.opacity(0.5))
                 .when(!disabled, |d| {
-                    d.hover(|d| d.border_color(colors.accent)).on_click(
+                    d.hover(|d| d.bg(colors.hover)).on_click(
                         cx.listener(|this, _, window, cx| this.set_open(!this.open, window, cx)),
                     )
                 })
@@ -390,6 +429,10 @@ impl Render for SelectState<Vec<SharedString>> {
                         .size(px(16.))
                         .text_color(colors.muted),
                 )
+                .when(
+                    !disabled && self.focus.is_focused(window) && window.last_input_was_keyboard(),
+                    |d| d.child(focus_outline(CONTROL_RADIUS, colors.text)),
+                )
                 .into_any_element()
         };
         let mut content = div()
@@ -398,7 +441,7 @@ impl Render for SelectState<Vec<SharedString>> {
             .on_prepaint(move |bounds, _, cx| entity.update(cx, |this, _| this.bounds = bounds))
             .child(trigger);
         if motion.should_render() {
-            let surface = self.surface(motion.progress, cx);
+            let surface = self.surface(motion.progress, window, cx);
             content = content.child(
                 deferred(
                     Positioner::side(self.bounds)

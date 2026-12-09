@@ -3,11 +3,13 @@ use super::{
     preferences,
 };
 use gpui_kit::component::{
-    Disableable, Sizable, Theme, ThemeMode,
+    Disableable, FocusableExt, Selectable, Sizable, Theme, ThemeMode,
     button::{Button, ButtonCustomVariant, ButtonVariants},
     scroll::ScrollbarMode,
 };
-use gpui_kit::{App, Entity, Global, Hsla, Rgba, SharedString, prelude::*, px, rgb, rgba};
+use gpui_kit::{
+    App, BoxShadow, Entity, Global, Hsla, Rgba, SharedString, prelude::*, px, rgb, rgba,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -58,10 +60,6 @@ pub struct Palette {
 impl Global for Palette {}
 
 impl Palette {
-    pub fn selected_text(self) -> Hsla {
-        contrast_text(self.element.blend(self.selected))
-    }
-
     fn hover_text(self) -> Hsla {
         contrast_text(self.element.blend(self.button_hover))
     }
@@ -75,7 +73,7 @@ impl Palette {
             element: rgb(0x2b313c).into(),
             hover: rgb(0x292f37).into(),
             // Slightly darkened from the light body of assets/app-icon.png in sRGB.
-            button_hover: rgb(0xbfe6dd).into(),
+            button_hover: rgba(0xb0e2d614).into(),
             selected: rgb(0xb0e2d6).into(),
             border: rgb(0x3a4351).into(),
             border_variant: rgb(0x2c333e).into(),
@@ -101,7 +99,7 @@ impl Palette {
             elevated: rgb(0xffffff).into(),
             element: rgb(0xedf0f4).into(),
             hover: rgb(0xe7ecef).into(),
-            button_hover: rgb(0xbfe6dd).into(),
+            button_hover: rgba(0x236b6014).into(),
             selected: rgb(0xb0e2d6).into(),
             border: rgb(0xc2cad5).into(),
             border_variant: rgb(0xdbe1e9).into(),
@@ -129,29 +127,66 @@ pub fn palette(cx: &App) -> Palette {
 /// Keep actionable controls distinct from the subtle hover of a whole list row.
 pub fn quiet_button(button: Button, cx: &App) -> Button {
     let p = palette(cx);
-    button
+    focus_button(button, p.text)
+        // Reserve the outline in every state so selection never shifts content.
+        .border_2()
+        .border_color(p.accent.opacity(0.))
         .custom(
             ButtonCustomVariant::new(cx)
-                .foreground(p.selected_text())
+                .foreground(p.text)
                 .hover_foreground(p.hover_text())
                 .hover(p.button_hover)
-                .active(p.selected),
+                .active(p.accent.opacity(0.14)),
         )
-        // The instance style supplies the resting label; pressed/hover colors
-        // are applied by the component's interactive states over that style.
-        .text_color(p.text)
+}
+
+/// A separate inner keyboard-focus contour, independent of the selected border.
+pub fn focus_button(button: Button, foreground: Hsla) -> Button {
+    button.focus_ring(false).focus_visible(move |style| {
+        // The outer 2px are covered by a selected border; the inner 2px stay visible.
+        style.shadow(vec![
+            BoxShadow::new(px(0.), px(0.), foreground.opacity(0.7))
+                .spread_radius(px(4.))
+                .inset(),
+        ])
+    })
+}
+
+pub fn primary_button(button: Button, cx: &App) -> Button {
+    let p = palette(cx);
+    focus_button(button.primary(), p.accent_text)
+        .border_2()
+        .border_color(p.accent.opacity(0.))
 }
 
 pub trait ButtonStateExt {
+    fn selected_style(self, selected: bool, cx: &App) -> Self;
     fn disabled_style(self, disabled: bool, cx: &App) -> Self;
 }
 
 impl ButtonStateExt for Button {
+    fn selected_style(self, selected: bool, cx: &App) -> Self {
+        let p = palette(cx);
+        self.selected(selected).when(selected, |button| {
+            button
+                .bg(p.accent.opacity(0.))
+                .border_color(p.accent)
+                .text_color(p.text)
+        })
+    }
+
     fn disabled_style(self, disabled: bool, cx: &App) -> Self {
+        let selected = self.is_selected();
         // Explicit resting/selected text overrides the component's disabled
         // foreground too, so apply this after the button's other colors.
-        self.disabled(disabled)
-            .when(disabled, |button| button.text_color(palette(cx).disabled))
+        self.disabled(disabled).when(disabled, |button| {
+            button
+                .text_color(palette(cx).disabled)
+                .when(selected, |button| {
+                    button.border_color(palette(cx).disabled.opacity(0.4))
+                })
+                .focus_visible(|style| style.shadow_none())
+        })
     }
 }
 
@@ -617,7 +652,8 @@ fn apply_component_theme(theme: &mut Theme, p: Palette) {
     set!(p.element; button, button_secondary, secondary, muted, skeleton, switch);
     set!(p.button_hover; button_hover, button_secondary_hover, secondary_hover);
     set!(p.hover; list_hover, table_hover);
-    set!(p.selected; accent, button_active, button_secondary_active, secondary_active,
+    set!(p.accent.opacity(0.14); button_active, button_secondary_active, secondary_active);
+    set!(p.accent.opacity(0.); accent,
         list_active, table_active, sidebar_accent, sidebar_primary, drop_target);
     set!(p.selected.opacity(0.28); selection);
     set!(p.border; border, input, window_border);
@@ -629,7 +665,7 @@ fn apply_component_theme(theme: &mut Theme, p: Palette) {
         table_foot_foreground, switch_thumb);
     set!(p.muted; muted_foreground, tab_foreground, description_list_label_foreground, scrollbar_thumb_hover);
     set!(p.panel; description_list_label);
-    set!(p.selected_text(); accent_foreground, sidebar_accent_foreground, sidebar_primary_foreground);
+    set!(p.text; accent_foreground, sidebar_accent_foreground, sidebar_primary_foreground);
     set!(p.accent; primary, button_primary, info, button_info, caret, ring, link, link_hover,
         link_active, drag_border, list_active_border, table_active_border, list_highlight_foreground,
         progress_bar, slider_bar, slider_thumb);

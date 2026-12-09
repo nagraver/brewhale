@@ -1,10 +1,10 @@
 use super::dropdown::{SelectEvent, SelectState};
 use super::models::{Asset, Snapshot, SubscriptionDetails};
-use super::theme::{CONTROL_RADIUS, DIALOG_RADIUS, palette, select_control};
+use super::theme::{ButtonStateExt, CONTROL_RADIUS, DIALOG_RADIUS, palette, select_control};
 use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::{
-    Disableable, IndexPath, Sizable,
-    button::{Button, ButtonVariants},
+    IndexPath, Sizable,
+    button::Button,
     input::{Input, InputEvent, InputState},
     scroll::ScrollableElement,
 };
@@ -603,8 +603,7 @@ impl Render for Editor {
                         fields.child(div().flex().child(
                             Self::button("choose-app", "Choose application…")
                                 .map(|b| super::theme::quiet_button(b, cx))
-                                .disabled(self.saving)
-                                .when(self.saving, |b| b.text_color(colors.disabled))
+                                .disabled_style(self.saving, cx)
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.choose_file(window, cx)),
                                 ),
@@ -624,8 +623,7 @@ impl Render for Editor {
                         div().flex().child(
                             Self::button("choose-preset", "Choose file…")
                                 .map(|b| super::theme::quiet_button(b, cx))
-                                .disabled(self.saving)
-                                .when(self.saving, |b| b.text_color(colors.disabled))
+                                .disabled_style(self.saving, cx)
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.choose_file(window, cx)),
                                 ),
@@ -768,17 +766,16 @@ impl Render for Editor {
                             .child(
                                 Self::button("cancel-editor", "Cancel")
                                     .map(|b| super::theme::quiet_button(b, cx))
-                                    .disabled(self.saving)
-                                    .when(self.saving, |b| b.text_color(colors.disabled))
+                                    .disabled_style(self.saving, cx)
                                     .on_click(
                                         cx.listener(|this, _, window, cx| this.cancel(window, cx)),
                                     ),
                             )
                             .child(
                                 Self::button("save-editor", "Save")
-                                    .primary()
+                                    .map(|b| super::theme::primary_button(b, cx))
                                     .min_w(px(80.))
-                                    .disabled(self.saving || !self.valid(cx))
+                                    .disabled_style(self.saving || !self.valid(cx), cx)
                                     .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
                             ),
                     ),
