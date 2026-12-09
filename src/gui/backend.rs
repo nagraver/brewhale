@@ -35,6 +35,7 @@ impl Backend {
             "The bundled VPN helper is missing. Reinstall Brewhale."
         );
         let home = brewhale::cli::default_home();
+        brewhale::store::validate_profile_location(&home)?;
         Ok(Self { helper, home })
     }
 
@@ -61,6 +62,23 @@ impl Backend {
 
     pub fn run(&self, arguments: &[String], input: Option<String>) -> Result<String> {
         self.run_for(arguments, input, OPERATION_TIMEOUT)
+    }
+
+    pub fn run_cancellable(
+        &self,
+        arguments: &[String],
+        input: Option<String>,
+        cancelled: &AtomicBool,
+    ) -> Result<String> {
+        let mut command = self.command(arguments);
+        let reply = capture(
+            &mut command,
+            input.as_deref(),
+            OPERATION_TIMEOUT,
+            Some(cancelled),
+            |_| Ok(()),
+        )?;
+        reply.text(input.as_deref())
     }
 
     fn run_for(

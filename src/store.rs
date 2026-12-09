@@ -11,6 +11,28 @@ use std::path::{Component, Path, PathBuf};
 
 const MAX_PROFILE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Never replace an unmigrated default profile with an apparently empty one.
+/// Explicit custom profiles (including the old path during migration) still work.
+pub fn validate_profile_location(path: &Path) -> Result<()> {
+    let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    let config = PathBuf::from(home).join(".config");
+    let current = config.join("brewhale");
+    if canonical(path)? == canonical(&current)?
+        && !current.join("state.json").try_exists()?
+        && config.join("vctl/state.json").try_exists()?
+    {
+        bail!(
+            "Your existing profile must be moved from ~/.config/vctl to ~/.config/brewhale. \
+             Disconnect and uninstall the old system service before moving it, then install \
+             the helper again. See the profile migration instructions in README. \
+             No settings have been changed."
+        );
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct Store {
     pub home: PathBuf,
@@ -19,6 +41,7 @@ pub struct Store {
 impl Store {
     /// Resolves a profile identity without creating files. Status stays read-only.
     pub fn new(home: impl AsRef<Path>) -> Result<Self> {
+        validate_profile_location(home.as_ref())?;
         Ok(Self {
             home: canonical(home.as_ref())?,
         })

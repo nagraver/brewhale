@@ -2,3 +2,7 @@
 dist/
 target/
 .DS_Store
+# Private profiles must never be committed, including accidental local copies.
+state.json
+ui.json
+.config/

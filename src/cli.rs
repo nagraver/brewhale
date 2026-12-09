@@ -14,21 +14,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub fn default_home() -> PathBuf {
-    for key in ["BREWHALE_HOME", "WHALE_HOME", "VCTL_HOME"] {
-        if let Some(path) = std::env::var_os(key).filter(|value| !value.is_empty()) {
-            return PathBuf::from(path);
-        }
+    if let Some(path) = std::env::var_os("BREWHALE_HOME").filter(|value| !value.is_empty()) {
+        return PathBuf::from(path);
     }
-    let config = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config");
-    let current = config.join("brewhale");
-    let legacy = config.join("vctl");
-    // The running system helper identifies a profile by its canonical path.
-    // Keep an existing profile in place; new installations use the new name.
-    if !current.join("state.json").exists() && legacy.join("state.json").exists() {
-        legacy
-    } else {
-        current
-    }
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/brewhale")
 }
 #[derive(Parser)]
 #[command(name="brewhale", version=crate::VERSION, about="Brewhale VPN — manage settings in the macOS application")]
@@ -260,6 +249,7 @@ pub fn public_main() -> Result<()> {
         println!();
         return Ok(());
     };
+    crate::store::validate_profile_location(&args.home)?;
     let action = match command {
         PublicCommand::Up => Some("up"),
         PublicCommand::Down => Some("down"),
@@ -557,6 +547,7 @@ pub fn helper_main() -> Result<()> {
         println!();
         return Ok(());
     };
+    crate::store::validate_profile_location(&args.home)?;
     match command {
         HelperCommand::Snapshot => output(&snapshot::build(&args.home)?),
         HelperCommand::ControllerStatus => output(&service::controller_call(&args.home, "status")?),

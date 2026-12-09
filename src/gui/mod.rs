@@ -112,6 +112,7 @@ struct Brewhale {
     last_refresh: Instant,
     copied: Option<(String, Instant)>,
     editor: Option<Entity<Editor>>,
+    editor_cancel: Option<Arc<AtomicBool>>,
     pending_editor: Option<EditorKind>,
     confirmation: Option<Confirmation>,
     details: Option<String>,
@@ -132,6 +133,9 @@ struct Brewhale {
 }
 impl Drop for Brewhale {
     fn drop(&mut self) {
+        if let Some(cancel) = &self.editor_cancel {
+            cancel.store(true, Ordering::Release);
+        }
         if let Some(cancel) = &self.ping_cancel {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -252,6 +256,7 @@ impl Brewhale {
             last_refresh: Instant::now(),
             copied: None,
             editor: None,
+            editor_cancel: None,
             pending_editor: None,
             confirmation: None,
             details: None,
@@ -371,6 +376,17 @@ impl Brewhale {
                 }
                 Reply::Complete(result, close_editor) => {
                     self.busy = None;
+                    // Cancellation is acknowledged only after the worker has reaped
+                    // its process group. A late result must not reopen an error or
+                    // affect a newly opened editor.
+                    if self
+                        .editor_cancel
+                        .take()
+                        .is_some_and(|cancel| cancel.load(Ordering::Acquire))
+                    {
+                        self.refresh();
+                        continue;
+                    }
                     match result {
                         Ok(_) => {
                             if close_editor && let Some(editor) = self.editor.take() {
@@ -466,10 +482,25 @@ impl Brewhale {
         self.generation += 1;
         let backend = self.backend.clone();
         let tx = self.sender.clone();
+        let cancel = if close_editor
+            && matches!(&work, Work::Command(args, _) if
+                args.first().is_some_and(|arg| arg == "sub") &&
+                args.get(1).is_some_and(|arg| matches!(arg.as_str(), "add" | "edit")))
+        {
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.editor_cancel = Some(cancel.clone());
+            Some(cancel)
+        } else {
+            None
+        };
         std::thread::spawn(move || {
             let reply = match work {
                 Work::Command(args, input) => Reply::Complete(
-                    backend.run(&args, input).map_err(|e| e.to_string()),
+                    match cancel {
+                        Some(cancel) => backend.run_cancellable(&args, input, &cancel),
+                        None => backend.run(&args, input),
+                    }
+                    .map_err(|e| e.to_string()),
                     close_editor,
                 ),
                 Work::Tunnel(action) => Reply::Complete(
@@ -557,7 +588,11 @@ impl Brewhale {
             window,
             |this, editor, event, window, cx| match event {
                 EditorEvent::Cancel => {
-                    if this.busy.is_none() {
+                    if let Some(cancel) = &this.editor_cancel {
+                        cancel.store(true, Ordering::Release);
+                        this.busy = Some("Cancelling…".into());
+                    }
+                    if this.busy.is_none() || this.editor_cancel.is_some() {
                         this.editor = None;
                         window.focus(&this.focus, cx);
                         cx.notify();

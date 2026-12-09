@@ -29,8 +29,8 @@ class Brewhale < Formula
         open "#{opt_prefix}/Brewhale.app"
 
       CLI commands: brewhale up, brewhale down, brewhale status.
-      New profiles use ~/.config/brewhale, or BREWHALE_HOME when set.
-      Existing profiles are detected automatically in their previous location.
+      Profiles use ~/.config/brewhale, or BREWHALE_HOME when set.
+      Profiles in ~/.config/vctl require a one-time migration; see README.
       First connection requests macOS administrator approval to install the helper.
       If Brewhale requests a helper upgrade, disconnect and install it in Settings.
       Before uninstalling, disconnect and choose Settings > Uninstall service.

@@ -275,11 +275,18 @@ impl Editor {
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving {
+        if self.saving && !self.can_cancel_save() {
             return;
         }
         self.clear_secrets(window, cx);
         cx.emit(EditorEvent::Cancel);
+    }
+
+    fn can_cancel_save(&self) -> bool {
+        matches!(
+            self.kind,
+            EditorKind::SubscriptionAdd | EditorKind::SubscriptionEdit { .. }
+        )
     }
 
     pub(super) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -753,12 +760,15 @@ impl Render for Editor {
                     .py(px(16.))
                     .border_t_1()
                     .border_color(colors.border_variant)
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .text_color(colors.muted)
-                            .child(if self.saving { "Saving…" } else { "" }),
-                    )
+                    .child(div().text_size(px(14.)).text_color(colors.muted).child(
+                        if self.saving && self.can_cancel_save() {
+                            "Checking subscription…"
+                        } else if self.saving {
+                            "Saving…"
+                        } else {
+                            ""
+                        },
+                    ))
                     .child(
                         div()
                             .flex()
@@ -766,7 +776,7 @@ impl Render for Editor {
                             .child(
                                 Self::button("cancel-editor", "Cancel")
                                     .map(|b| super::theme::quiet_button(b, cx))
-                                    .disabled_style(self.saving, cx)
+                                    .disabled_style(self.saving && !self.can_cancel_save(), cx)
                                     .on_click(
                                         cx.listener(|this, _, window, cx| this.cancel(window, cx)),
                                     ),
