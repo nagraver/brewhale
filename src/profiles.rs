@@ -169,6 +169,7 @@ pub fn parse_uri(raw: &str) -> Result<Node> {
         "serviceName",
         "headerType",
         "fm",
+        "support-x25519mlkem768",
     ];
     let mut query = BTreeMap::new();
     if let Some(raw_query) = uri.query() {
@@ -226,6 +227,23 @@ pub fn parse_uri(raw: &str) -> Result<Node> {
         matches!(security.as_str(), "none" | "tls" | "reality"),
         "unsupported security"
     );
+    if let Some(hint) = query.get("support-x25519mlkem768") {
+        ensure!(
+            security == "reality",
+            "ML-KEM support hint requires Reality"
+        );
+        ensure!(
+            matches!(hint.as_str(), "true" | "1" | "false" | "0"),
+            "invalid ML-KEM support hint"
+        );
+        // This URI extension toggles Mihomo's removal of the hybrid key share.
+        // Bundled Xray preserves it natively; there is no corresponding Xray
+        // setting. Keep the hint out of the outbound and its stable identity.
+        ensure!(
+            matches!(hint.as_str(), "true" | "1"),
+            "Disabling Reality ML-KEM is not supported by the bundled Xray engine"
+        );
+    }
     let insecure = get("allowInsecure", &get("insecure", "0"));
     ensure!(
         matches!(insecure.as_str(), "0" | "false" | ""),

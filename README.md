@@ -32,16 +32,17 @@ open "$(brew --prefix brewhale)/Brewhale.app"
 HOMEBREW_NO_AUTO_UPDATE=1 brew tap nagraver/brewhale https://github.com/nagraver/brewhale.git
 brew trust --formula nagraver/brewhale/brewhale
 HOMEBREW_NO_AUTO_UPDATE=1 brew migrate --formula nagraver/brewhale/whale
-HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 \
+HOMEBREW_NO_AUTO_UPDATE=1 \
   brew upgrade --formula nagraver/brewhale/brewhale
 brewhale --version
 brewhale status
 open "$(brew --prefix nagraver/brewhale/brewhale)/Brewhale.app"
 ```
 
-`formula_renames.json` сообщает Homebrew о смене имени: старые установленные версии
-переносятся в каталог пакета `brewhale`, а автоматическая очистка при этом обновлении
-отключена. Homebrew не переносит пользовательский профиль и не устанавливает
+`formula_renames.json` сообщает Homebrew о смене имени: установленные версии
+переносятся в каталог пакета `brewhale`. После обновления старые сборки можно удалить
+командой `brew cleanup brewhale`, чтобы macOS не предлагала прежнее приложение Whale.
+Homebrew не переносит пользовательский профиль и не устанавливает
 системного помощника: эти действия выполняются отдельно.
 Старый tap можно оставить; пока подключены оба источника, для следующих обновлений
 используйте `brew upgrade nagraver/brewhale/brewhale`, чтобы явно выбрать новый.
@@ -251,7 +252,7 @@ open "$(brew --prefix local/brewhale/brewhale)/Brewhale.app"
 
 ## Ручной выпуск релиза и обновление формулы
 
-Ниже пример для `0.7.8`; каждый следующий релиз получает новый номер.
+Ниже пример для `0.7.9`; каждый следующий релиз получает новый номер.
 Уже опубликованные архивы и теги не заменяйте. Все команды выполняются вручную
 из корня репозитория. Сначала публикуется архив, затем формула: пока архив не доступен,
 пользователи Homebrew продолжают получать предыдущий рабочий релиз.
@@ -261,7 +262,7 @@ open "$(brew --prefix local/brewhale/brewhale)/Brewhale.app"
    обычной проверкой Cargo, затем соберите архив:
 
    ```sh
-   release_version=0.7.8
+   release_version=0.7.9
    release_tag="v$release_version"
    release_archive="brewhale-$release_version-macos-arm64.tar.gz"
    MACOSX_DEPLOYMENT_TARGET=13.0 cargo check --offline --features gui
@@ -321,9 +322,9 @@ open "$(brew --prefix local/brewhale/brewhale)/Brewhale.app"
    сборкой. См. [публикацию черновика](https://cli.github.com/manual/gh_release_edit).
 
 5. Теперь обновите три поля в `Formula/brewhale.rb`: `version`, `url` и `sha256`.
-   Для примера выше версия — `0.7.8`, ссылка —
-   `https://github.com/nagraver/brewhale/releases/download/v0.7.8/brewhale-0.7.8-macos-arm64.tar.gz`,
-   сумма — первые 64 символа из `dist/brewhale-0.7.8-macos-arm64.tar.gz.sha256`.
+   Для примера выше версия — `0.7.9`, ссылка —
+   `https://github.com/nagraver/brewhale/releases/download/v0.7.9/brewhale-0.7.9-macos-arm64.tar.gz`,
+   сумма — первые 64 символа из `dist/brewhale-0.7.9-macos-arm64.tar.gz.sha256`.
    Отправьте формулу отдельным коммитом:
 
    ```sh
