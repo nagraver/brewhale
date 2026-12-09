@@ -25,16 +25,16 @@ pub struct Backend {
 
 impl Backend {
     pub fn new() -> Result<Self> {
-        let executable = std::env::current_exe().context("Could not locate Whale")?;
+        let executable = std::env::current_exe().context("Could not locate Brewhale")?;
         let helper = executable
             .parent()
-            .context("Could not locate Whale")?
-            .join("whale-helper");
+            .context("Could not locate Brewhale")?
+            .join("brewhale-helper");
         ensure!(
             helper.is_file(),
-            "The bundled VPN helper is missing. Reinstall Whale."
+            "The bundled VPN helper is missing. Reinstall Brewhale."
         );
-        let home = whale::cli::default_home();
+        let home = brewhale::cli::default_home();
         Ok(Self { helper, home })
     }
 
@@ -44,7 +44,7 @@ impl Backend {
             serde_json::from_str(&reply).context("Could not read the VPN status")?;
         ensure!(
             snapshot.protocol == PROTOCOL_VERSION,
-            "This helper version is incompatible. Reinstall Whale."
+            "This helper version is incompatible. Reinstall Brewhale."
         );
         Ok(snapshot)
     }
@@ -55,7 +55,7 @@ impl Backend {
             None,
         )?;
         serde_json::from_str(&reply).map_err(|_| {
-            anyhow::anyhow!("Could not read subscription details. Update Whale and try again.")
+            anyhow::anyhow!("Could not read subscription details. Update Brewhale and try again.")
         })
     }
 

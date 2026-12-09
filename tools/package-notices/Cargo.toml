@@ -1,10 +1,10 @@
 [package]
-name = "whale-package-notices"
+name = "brewhale-package-notices"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
-description = "Build-only redistribution notices and release manifest for Whale"
+description = "Build-only redistribution notices and release manifest for Brewhale"
 
 [dependencies]
 anyhow = "1"

@@ -12,28 +12,28 @@ if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
   echo "Homebrew archives currently support macOS arm64 only." >&2
   exit 1
 fi
-app=dist/Whale.app
-core=${WHALE_BUILD_CORE:-.tools/xray}
+app=dist/Brewhale.app
+core=${BREWHALE_BUILD_CORE:-.tools/xray}
 cargo=${CARGO:-"$HOME/.cargo/bin/cargo"}
 command -v go >/dev/null # Packaging only: collects licenses of Xray dependencies.
 command -v "$cargo" >/dev/null
-test "$(dist/whale --version)" = "whale $version"
-test "$(dist/whale-helper --version)" = "whale-helper $version"
+test "$(dist/brewhale --version)" = "brewhale $version"
+test "$(dist/brewhale-helper --version)" = "brewhale-helper $version"
 test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$version"
 test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")" = 13.0
-test "$("$app/Contents/Helpers/whale" --version)" = "whale $version"
-test "$("$app/Contents/MacOS/whale-helper" --version)" = "whale-helper $version"
-test "$("$app/Contents/MacOS/Whale" --version)" = "whale-gui $version"
+test "$("$app/Contents/Helpers/brewhale" --version)" = "brewhale $version"
+test "$("$app/Contents/MacOS/brewhale-helper" --version)" = "brewhale-helper $version"
+test "$("$app/Contents/MacOS/Brewhale" --version)" = "brewhale-gui $version"
 codesign --verify --deep --strict "$app"
-for binary in dist/whale dist/whale-helper "$app/Contents/Helpers/whale" \
-  "$app/Contents/MacOS/whale-helper" "$app/Contents/MacOS/Whale" "$app/Contents/MacOS/xray"; do
+for binary in dist/brewhale dist/brewhale-helper "$app/Contents/Helpers/brewhale" \
+  "$app/Contents/MacOS/brewhale-helper" "$app/Contents/MacOS/Brewhale" "$app/Contents/MacOS/xray"; do
   test "$(lipo -archs "$binary")" = arm64
 done
 expected_sha=$(awk '$2 == "arm64" {print $1}' XRAY_SHA256)
 test -n "$expected_sha"
 test "$(shasum -a 256 "$core" | awk '{print $1}')" = "$expected_sha"
 
-name="whale-$version-macos-arm64"
+name="brewhale-$version-macos-arm64"
 staging=$(mktemp -d "$PWD/dist/.package.XXXXXX")
 trap 'rm -rf "$staging"' EXIT HUP INT TERM
 # Deep app signing replaces the engine's linker signature. Reproduce that
@@ -47,13 +47,13 @@ case "$("$app/Contents/MacOS/xray" version)" in
 esac
 package="$staging/$name"
 mkdir -p "$package/bin" "$package/libexec" "$package/completions" "$package/licenses/xray"
-cp -p "$app/Contents/Helpers/whale" "$package/bin/whale"
-cp -p "$app/Contents/MacOS/whale-helper" "$package/libexec/whale-helper"
+cp -p "$app/Contents/Helpers/brewhale" "$package/bin/brewhale"
+cp -p "$app/Contents/MacOS/brewhale-helper" "$package/libexec/brewhale-helper"
 cp -p "$app/Contents/MacOS/xray" "$package/libexec/xray"
-ditto --noextattr --noqtn "$app" "$package/Whale.app"
-cmp "$package/bin/whale" "$package/Whale.app/Contents/Helpers/whale"
-cmp "$package/libexec/whale-helper" "$package/Whale.app/Contents/MacOS/whale-helper"
-cp completions/_whale completions/whale.bash completions/whale.fish "$package/completions/"
+ditto --noextattr --noqtn "$app" "$package/Brewhale.app"
+cmp "$package/bin/brewhale" "$package/Brewhale.app/Contents/Helpers/brewhale"
+cmp "$package/libexec/brewhale-helper" "$package/Brewhale.app/Contents/MacOS/brewhale-helper"
+cp completions/_brewhale completions/brewhale.bash completions/brewhale.fish "$package/completions/"
 cp VERSION XRAY_VERSION README.md "$package/"
 curl --fail --location --silent --show-error --connect-timeout 10 --max-time 60 \
   --proto '=https' --proto-redir '=https' \
@@ -69,7 +69,7 @@ rust_sysroot=$("$rustc" --print sysroot)
   --manifest-path tools/package-notices/Cargo.toml --target-dir target/package-tools -- \
   "$package" "$staging/cargo-metadata.json" "$version" "$core_version" "$rust_sysroot"
 
-codesign --verify --deep --strict "$package/Whale.app"
+codesign --verify --deep --strict "$package/Brewhale.app"
 COPYFILE_DISABLE=1 tar -czf "$staging/$name.tar.gz" -C "$staging" "$name"
 mv "$staging/$name.tar.gz" "dist/$name.tar.gz"
 (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")

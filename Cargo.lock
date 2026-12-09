@@ -695,6 +695,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "brewhale"
+version = "0.7.3"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "gpui-kit",
+ "hex",
+ "indexmap",
+ "ipnet",
+ "libc",
+ "plist",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "signal-hook",
+ "socket2 0.5.10",
+ "tempfile",
+ "url",
+]
+
+[[package]]
 name = "bstr"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7324,29 +7347,6 @@ dependencies = [
  "raw-window-handle",
  "static_assertions",
  "web-sys",
-]
-
-[[package]]
-name = "whale"
-version = "0.7.2"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "clap",
- "gpui-kit",
- "hex",
- "indexmap",
- "ipnet",
- "libc",
- "plist",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "signal-hook",
- "socket2 0.5.10",
- "tempfile",
- "url",
 ]
 
 [[package]]

@@ -18,7 +18,74 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const SERVICE_ROOT: &str = "/Library/Application Support/vctl";
+const SERVICE_ROOT: &str = "/Library/Application Support/brewhale";
+// Existing controllers must remain reachable until an orderly helper upgrade.
+const LEGACY_SERVICE_ROOT: &str = "/Library/Application Support/vctl";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServiceLayout {
+    Current,
+    Legacy,
+}
+impl ServiceLayout {
+    fn root(self) -> &'static Path {
+        Path::new(match self {
+            Self::Current => SERVICE_ROOT,
+            Self::Legacy => LEGACY_SERVICE_ROOT,
+        })
+    }
+    fn label(self, profile: &Path, uid: u32) -> String {
+        let name = match self {
+            Self::Current => "brewhale",
+            Self::Legacy => "vctl",
+        };
+        format!(
+            "io.github.nagraver.{name}.{uid}.{}",
+            profile_digest(profile)
+        )
+    }
+    fn controller_label(self, profile: &Path, uid: u32) -> String {
+        format!("{}.control", self.label(profile, uid))
+    }
+    fn runtime(self, profile: &Path, uid: u32) -> PathBuf {
+        self.root()
+            .join("runtime")
+            .join(format!("{uid}-{}", profile_digest(profile)))
+    }
+    fn socket(self, profile: &Path, uid: u32) -> PathBuf {
+        self.root()
+            .join("sockets")
+            .join(format!("{uid}-{}.sock", profile_digest(profile)))
+    }
+    fn plist(self, profile: &Path, uid: u32) -> PathBuf {
+        PathBuf::from("/Library/LaunchDaemons")
+            .join(format!("{}.plist", self.controller_label(profile, uid)))
+    }
+}
+
+fn profile_digest(profile: &Path) -> String {
+    hex::encode(Sha256::digest(profile.as_os_str().as_encoded_bytes()))[..12].to_owned()
+}
+
+fn installed_layout(profile: &Path, uid: u32) -> ServiceLayout {
+    discover_layout(profile, uid, |path| path.exists())
+}
+
+fn discover_layout(profile: &Path, uid: u32, exists: impl Fn(&Path) -> bool) -> ServiceLayout {
+    // Definitions take precedence over a stale socket from an earlier process.
+    // During migration the new definition is published only after the old job stops.
+    for layout in [ServiceLayout::Current, ServiceLayout::Legacy] {
+        if exists(&layout.plist(profile, uid)) {
+            return layout;
+        }
+    }
+    for layout in [ServiceLayout::Current, ServiceLayout::Legacy] {
+        if exists(&layout.socket(profile, uid)) {
+            return layout;
+        }
+    }
+    ServiceLayout::Current
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,32 +121,18 @@ fn decode_request(body: &[u8]) -> Result<Request> {
     }
     Ok(request)
 }
-fn label(profile: &Path, uid: u32) -> String {
-    let digest = Sha256::digest(profile.as_os_str().as_encoded_bytes());
-    format!(
-        "io.github.nagraver.vctl.{uid}.{}",
-        &hex::encode(digest)[..12]
-    )
-}
 fn runtime_path(profile: &Path, uid: u32) -> PathBuf {
-    PathBuf::from(SERVICE_ROOT).join("runtime").join(format!(
-        "{uid}-{}",
-        &hex::encode(Sha256::digest(profile.as_os_str().as_encoded_bytes()))[..12]
-    ))
+    ServiceLayout::Current.runtime(profile, uid)
 }
 
 fn controller_label(profile: &Path, uid: u32) -> String {
-    format!("{}.control", label(profile, uid))
+    ServiceLayout::Current.controller_label(profile, uid)
 }
 fn controller_socket(profile: &Path, uid: u32) -> PathBuf {
-    PathBuf::from(SERVICE_ROOT).join("sockets").join(format!(
-        "{uid}-{}.sock",
-        &hex::encode(Sha256::digest(profile.as_os_str().as_encoded_bytes()))[..12]
-    ))
+    ServiceLayout::Current.socket(profile, uid)
 }
 fn controller_plist(profile: &Path, uid: u32) -> PathBuf {
-    PathBuf::from("/Library/LaunchDaemons")
-        .join(format!("{}.plist", controller_label(profile, uid)))
+    ServiceLayout::Current.plist(profile, uid)
 }
 fn require_root() -> Result<()> {
     if unsafe { libc::geteuid() } != 0 {
@@ -174,13 +227,27 @@ pub(crate) fn check_runtime(profile: &Path, runtime: &Path, uid: u32) -> Result<
     ensure_root_directory(runtime, 0o700)
 }
 pub(crate) struct TunLease {
-    _lock: RuntimeLock,
+    _locks: Vec<RuntimeLock>,
 }
 pub(crate) fn exclusive_tun() -> Result<TunLease> {
     ensure_root_directory(Path::new(SERVICE_ROOT), 0o755)?;
-    Ok(TunLease {
-        _lock: RuntimeLock::acquire(PathBuf::from(SERVICE_ROOT).join("connection.lock"))?,
-    })
+    let legacy = Path::new(LEGACY_SERVICE_ROOT);
+    // Keep this coordination file even on fresh installations: an older client
+    // installed later must not be able to acquire a separate system-wide lease.
+    ensure_root_directory(legacy, 0o755)?;
+    acquire_tun_locks(
+        Path::new(SERVICE_ROOT).join("connection.lock"),
+        legacy.join("connection.lock"),
+    )
+}
+fn acquire_tun_locks(current: PathBuf, legacy: PathBuf) -> Result<TunLease> {
+    // Old installed helpers know only the second lock. Holding both prevents a
+    // legacy profile and a Brewhale profile from owning system DNS together.
+    let locks = vec![
+        RuntimeLock::acquire(current)?,
+        RuntimeLock::acquire(legacy)?,
+    ];
+    Ok(TunLease { _locks: locks })
 }
 fn recover_stopped(runtime: &Path) -> Result<()> {
     let _runtime = RuntimeLock::acquire(runtime.join("runtime.lock"))?;
@@ -193,8 +260,17 @@ fn recover_stopped(runtime: &Path) -> Result<()> {
 /// The system lease is required before interpreting any profile's shared DNS value.
 /// Recover stale children/journals before a different profile acquires that value.
 pub(crate) fn recover_stale_runtimes(lease: &TunLease, current: &Path) -> Result<()> {
-    let root = PathBuf::from(SERVICE_ROOT).join("runtime");
-    ensure_root_directory(&root, 0o755)?;
+    for layout in [ServiceLayout::Current, ServiceLayout::Legacy] {
+        let root = layout.root().join("runtime");
+        if layout == ServiceLayout::Legacy && !root.try_exists()? {
+            continue;
+        }
+        ensure_root_directory(&root, 0o755)?;
+        recover_runtime_root(lease, current, &root)?;
+    }
+    Ok(())
+}
+fn recover_runtime_root(lease: &TunLease, current: &Path, root: &Path) -> Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let path = entry.path();
@@ -274,7 +350,7 @@ fn peer_uid(stream: &UnixStream) -> Result<u32> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = stream;
-        bail!("Whale system control requires macOS")
+        bail!("Brewhale system control requires macOS")
     }
 }
 fn frame(stream: &mut UnixStream, maximum: usize) -> Result<Vec<u8>> {
@@ -315,8 +391,11 @@ fn frame(stream: &mut UnixStream, maximum: usize) -> Result<Vec<u8>> {
     bail!("Incomplete or oversized control response")
 }
 fn exchange(profile: &Path, uid: u32, action: &str) -> Result<Value> {
-    let mut stream = UnixStream::connect(controller_socket(profile, uid))
-        .context("System helper is not available; install it in Whale")?;
+    exchange_at(installed_layout(profile, uid), profile, uid, action)
+}
+fn exchange_at(layout: ServiceLayout, profile: &Path, uid: u32, action: &str) -> Result<Value> {
+    let mut stream = UnixStream::connect(layout.socket(profile, uid))
+        .context("System helper is not available; install it in Brewhale")?;
     if peer_uid(&stream)? != 0 {
         bail!("System helper identity check failed")
     }
@@ -335,10 +414,10 @@ fn exchange(profile: &Path, uid: u32, action: &str) -> Result<Value> {
     stream.write_all(b"\n")?;
     let bytes = frame(&mut stream, 1_048_576)?;
     let reply: Reply = serde_json::from_slice(&bytes).map_err(|_| {
-        anyhow::anyhow!("System helper upgrade required; approve installation in Whale")
+        anyhow::anyhow!("System helper upgrade required; approve installation in Brewhale")
     })?;
     if reply.protocol != crate::PROTOCOL_VERSION || reply.version != crate::HELPER_WIRE_VERSION {
-        bail!("System helper upgrade required; approve installation in Whale")
+        bail!("System helper upgrade required; approve installation in Brewhale")
     }
     if let Some(error) = reply.error {
         bail!(error)
@@ -368,16 +447,17 @@ pub fn controller_call(profile: &Path, action: &str) -> Result<Value> {
 pub fn snapshot(profile: &Path) -> Result<Value> {
     let profile = canonical(profile)?;
     let uid = unsafe { libc::getuid() };
-    let installed = controller_plist(&profile, uid).exists();
-    if !controller_socket(&profile, uid).exists() {
+    let layout = installed_layout(&profile, uid);
+    let installed = layout.plist(&profile, uid).exists();
+    if !layout.socket(&profile, uid).exists() {
         let mut status = Status::new(ConnectionState::Stopped);
         if installed {
             status.connection_state = ConnectionState::Failed;
-            status.error = Some("System helper is unavailable; reinstall it in Whale".into());
+            status.error = Some("System helper is unavailable; reinstall it in Brewhale".into());
         }
         return Ok(status.native(installed));
     }
-    match exchange(&profile, uid, "status") {
+    match exchange_at(layout, &profile, uid, "status") {
         Ok(value) => value
             .get("tun")
             .cloned()
@@ -399,7 +479,10 @@ pub fn core_path(override_path: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = override_path {
         candidates.push(path.to_path_buf());
     }
-    if let Some(path) = std::env::var_os("WHALE_CORE").or_else(|| std::env::var_os("VCTL_CORE")) {
+    if let Some(path) = std::env::var_os("BREWHALE_CORE")
+        .or_else(|| std::env::var_os("WHALE_CORE"))
+        .or_else(|| std::env::var_os("VCTL_CORE"))
+    {
         candidates.push(PathBuf::from(path));
     }
     candidates.extend([
@@ -426,11 +509,11 @@ pub fn core_path(override_path: Option<&Path>) -> Result<PathBuf> {
         )?;
         let version = String::from_utf8_lossy(&output.stdout);
         if !output.success || !version.starts_with("Xray 26.9.9 ") {
-            bail!("Whale requires the bundled Xray 26.9.9 engine")
+            bail!("Brewhale requires the bundled Xray 26.9.9 engine")
         }
         return Ok(path);
     }
-    bail!("Bundled Xray engine is missing; reinstall Whale")
+    bail!("Bundled Xray engine is missing; reinstall Brewhale")
 }
 
 fn launchctl(arguments: &[&str], timeout: u64) -> Result<()> {
@@ -527,7 +610,7 @@ fn install_snapshot(directory: &Path, core: &Path) -> Result<PathBuf> {
     if release.exists() {
         ensure_root_directory(&release, 0o755)?;
         // A matching directory name is insufficient proof of immutable contents.
-        if read_executable(&release.join("whale-helper"))? != helper
+        if read_executable(&release.join("brewhale-helper"))? != helper
             || read_executable(&release.join("xray"))? != xray
         {
             bail!("Installed executable snapshot failed integrity verification")
@@ -538,7 +621,7 @@ fn install_snapshot(directory: &Path, core: &Path) -> Result<PathBuf> {
         .prefix(".install-")
         .tempdir_in(directory)?;
     fs::set_permissions(temporary.path(), fs::Permissions::from_mode(0o755))?;
-    atomic_write(&temporary.path().join("whale-helper"), &helper, 0o755)?;
+    atomic_write(&temporary.path().join("brewhale-helper"), &helper, 0o755)?;
     atomic_write(&temporary.path().join("xray"), &xray, 0o755)?;
     fs::rename(temporary.path(), &release)?;
     File::open(directory)?.sync_all()?;
@@ -639,12 +722,104 @@ impl Deployment for LaunchdDeployment<'_> {
     fn ready(&mut self) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
-            if exchange(self.profile, self.uid, "status").is_ok() {
+            if exchange_at(ServiceLayout::Current, self.profile, self.uid, "status").is_ok() {
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(100));
         }
         bail!("The new system helper did not complete its version handshake")
+    }
+}
+
+trait LegacyMigration {
+    fn prepare(&mut self) -> Result<()>;
+    fn replacement_stopped(&mut self) -> Result<bool>;
+    fn restore(&mut self) -> Result<()>;
+    fn retire(&mut self) -> Result<()>;
+}
+fn migrate_controller(
+    legacy: &mut impl LegacyMigration,
+    install: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let result = legacy.prepare().and_then(|()| install());
+    if let Err(error) = result {
+        match legacy.replacement_stopped() {
+            Ok(true) => (),
+            Ok(false) => bail!(
+                "Helper migration failed: {error:#}; the replacement helper is still loaded, so the previous controller remains stopped"
+            ),
+            Err(inspect) => bail!(
+                "Helper migration failed: {error:#}; replacement shutdown could not be verified: {inspect:#}"
+            ),
+        }
+        if let Err(rollback) = legacy.restore() {
+            bail!(
+                "Helper migration failed: {error:#}; restoring the previous service failed: {rollback:#}"
+            )
+        }
+        return Err(error);
+    }
+    legacy.retire()
+}
+struct PreviousController<'a> {
+    profile: &'a Path,
+    uid: u32,
+    target: String,
+    plist: PathBuf,
+    was_loaded: bool,
+    stopped: bool,
+}
+impl LegacyMigration for PreviousController<'_> {
+    fn prepare(&mut self) -> Result<()> {
+        stop_launchd(&self.target)?;
+        self.stopped = true;
+        let runtime = ServiceLayout::Legacy.runtime(self.profile, self.uid);
+        if runtime.try_exists()? {
+            ensure_root_directory(&runtime, 0o700)?;
+            recover_stopped(&runtime)?;
+        }
+        Ok(())
+    }
+    fn replacement_stopped(&mut self) -> Result<bool> {
+        if !self.was_loaded || !self.stopped {
+            return Ok(true);
+        }
+        // A failed new deployment may also fail to stop. Never restart the old
+        // controller until launchd confirms the replacement has gone away.
+        is_loaded(&format!(
+            "system/{}",
+            controller_label(self.profile, self.uid)
+        ))
+        .map(|loaded| !loaded)
+    }
+    fn restore(&mut self) -> Result<()> {
+        if self.was_loaded && self.stopped {
+            launchctl(
+                &[
+                    "bootstrap",
+                    "system",
+                    self.plist.to_str().context("Unsupported service path")?,
+                ],
+                30,
+            )?;
+        }
+        Ok(())
+    }
+    fn retire(&mut self) -> Result<()> {
+        match fs::remove_file(&self.plist) {
+            Ok(()) => {
+                File::open(self.plist.parent().context("Missing service directory")?)?.sync_all()?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+        let socket = ServiceLayout::Legacy.socket(self.profile, self.uid);
+        match fs::remove_file(socket) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
     }
 }
 
@@ -668,20 +843,17 @@ pub fn install_controller(profile: &Path, core: &Path) -> Result<()> {
     let was_loaded = is_loaded(&target)?;
     // The legacy controller and separate VPN service must not silently coexist
     // with the Rust controller. launchd sends their orderly termination signal.
-    let legacy_name = label(&profile, uid);
+    let legacy_name = ServiceLayout::Legacy.label(&profile, uid);
     let legacy_target = format!("system/{legacy_name}");
     let legacy_marker = PathBuf::from("/var/run").join(format!("{legacy_name}.enabled"));
     if legacy_marker.exists() {
         fs::remove_file(&legacy_marker)?;
     }
     stop_launchd(&legacy_target)?;
-    if was_loaded {
-        stop_launchd(&target)?;
-    }
     let definition = json!({
-        "Label":name,"ProgramArguments":[release.join("whale-helper"),"--home",profile,"--core",release.join("xray"),"_controller","--owner",uid.to_string()],
+        "Label":name,"ProgramArguments":[release.join("brewhale-helper"),"--home",profile,"--core",release.join("xray"),"_controller","--owner",uid.to_string()],
         "WorkingDirectory":release,"RunAtLoad":true,"KeepAlive":true,"ThrottleInterval":5,"ExitTimeOut":120,"Umask":63,
-        "EnvironmentVariables":{"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","WHALE_CONTROLLER_LABEL":name},
+        "EnvironmentVariables":{"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","BREWHALE_CONTROLLER_LABEL":name},
         "StandardOutPath":directory.join("controller.log"),"StandardErrorPath":directory.join("controller.log")
     });
     let mut body = Vec::new();
@@ -692,7 +864,24 @@ pub fn install_controller(profile: &Path, core: &Path) -> Result<()> {
         plist: &plist,
         target: &target,
     };
-    activate_deployment(&mut deployment, &body, previous.as_deref(), was_loaded)?;
+    let old_target = format!(
+        "system/{}",
+        ServiceLayout::Legacy.controller_label(&profile, uid)
+    );
+    let mut migration = PreviousController {
+        profile: &profile,
+        uid,
+        was_loaded: is_loaded(&old_target)?,
+        target: old_target,
+        plist: ServiceLayout::Legacy.plist(&profile, uid),
+        stopped: false,
+    };
+    migrate_controller(&mut migration, || {
+        if was_loaded {
+            stop_launchd(&target)?;
+        }
+        activate_deployment(&mut deployment, &body, previous.as_deref(), was_loaded)
+    })?;
     let legacy_plist = PathBuf::from("/Library/LaunchDaemons").join(format!("{legacy_name}.plist"));
     if legacy_plist.exists() {
         fs::remove_file(legacy_plist)?;
@@ -862,7 +1051,7 @@ impl Controller {
                 .arg(&self.runtime)
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-                .env("WHALE_CONTROLLER_PID", std::process::id().to_string());
+                .env("BREWHALE_CONTROLLER_PID", std::process::id().to_string());
             self.admission.check(ticket)?;
             match OwnedChild::spawn(&mut command) {
                 Ok(process) => {
@@ -1054,7 +1243,7 @@ pub fn serve_controller(profile: &Path, core: &Path, uid: u32) -> Result<()> {
     let profile = canonical(profile)?;
     profile_owner(&profile, Some(uid))?;
     let name = controller_label(&profile, uid);
-    if std::env::var("WHALE_CONTROLLER_LABEL").ok().as_deref() != Some(&name) {
+    if std::env::var("BREWHALE_CONTROLLER_LABEL").ok().as_deref() != Some(&name) {
         bail!("Controller must be started by the installed macOS service")
     }
     let runtime = runtime_path(&profile, uid);
@@ -1081,7 +1270,7 @@ pub fn serve_controller(profile: &Path, core: &Path, uid: u32) -> Result<()> {
     if recovery_failed {
         status.connection_state = ConnectionState::Failed;
         status.error = Some(
-            "DNS recovery is pending; disconnect any other Whale profile and use Recover DNS"
+            "DNS recovery is pending; disconnect any other Brewhale profile and use Recover DNS"
                 .into(),
         );
     }

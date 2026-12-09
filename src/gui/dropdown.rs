@@ -1,18 +1,16 @@
 //! Flat choice lists and action menus with a retained enter/exit surface.
 //! GPUI's styled Select unmounts immediately on close. Keeping this small view
 //! on the public Base primitives lets both directions share the same motion.
-use super::theme::{self, CONTROL_RADIUS, palette};
+use super::theme::{self, ButtonStateExt, CONTROL_RADIUS, palette};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{
-    Align, Disableable, ElementExt, POPUP_PRIORITY, Placement, Positioner, Presence,
-    Select as BaseSelect, Selectable,
+    Align, ElementExt, POPUP_PRIORITY, Placement, Positioner, Presence, Select as BaseSelect,
+    Selectable,
     actions::{Cancel, Confirm, SelectDown, SelectUp},
     motion::Transition,
 };
 use gpui_kit::component::{
-    Icon, IndexPath, Sizable, Size, StyledExt,
-    button::{Button, ButtonVariants},
-    scroll::ScrollableElement,
+    Icon, IndexPath, Sizable, Size, StyledExt, button::Button, scroll::ScrollableElement,
 };
 use gpui_kit::{prelude::*, *};
 use std::{rc::Rc, time::Duration};
@@ -204,7 +202,7 @@ impl SelectState<Vec<SharedString>> {
                 .text_color(if destructive {
                     colors.error
                 } else if highlighted || checked {
-                    colors.accent
+                    colors.selected_text()
                 } else {
                     colors.text
                 })
@@ -342,9 +340,12 @@ impl Render for SelectState<Vec<SharedString>> {
                 .w(px(40.))
                 .h(px(40.))
                 .rounded(px(CONTROL_RADIUS))
-                .custom(theme::quiet_button(cx))
+                .map(|b| theme::quiet_button(b, cx))
                 .selected(self.open)
-                .disabled(disabled)
+                .when(self.open && !disabled, |b| {
+                    b.text_color(colors.selected_text())
+                })
+                .disabled_style(disabled, cx)
                 .track_focus(&self.focus)
                 .on_click(cx.listener(|this, _, window, cx| this.set_open(!this.open, window, cx)))
                 .into_any_element()
@@ -422,7 +423,7 @@ impl Render for SelectState<Vec<SharedString>> {
                 .child(content)
                 .into_any_element()
         } else {
-            BaseSelect::new("whale-select")
+            BaseSelect::new("brewhale-select")
                 .open(self.open)
                 .disabled(disabled)
                 .focus_handle(&self.focus)

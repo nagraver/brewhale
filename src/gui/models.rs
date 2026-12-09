@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub use whale::PROTOCOL_VERSION;
+pub use brewhale::PROTOCOL_VERSION;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Server {
@@ -21,7 +21,7 @@ pub struct Subscription {
     #[serde(default)]
     pub interval: u64,
     #[serde(default)]
-    pub metadata: whale::model::SubscriptionMetadata,
+    pub metadata: brewhale::model::SubscriptionMetadata,
 }
 
 impl Subscription {

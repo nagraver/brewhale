@@ -43,7 +43,7 @@ fn main() -> Result<()> {
     let metadata = PathBuf::from(args.next().context("Expected Cargo metadata file")?);
     let version = args
         .next()
-        .context("Expected Whale version")?
+        .context("Expected Brewhale version")?
         .into_string()
         .map_err(|_| anyhow::anyhow!("Invalid version"))?;
     let core_version = args
@@ -77,7 +77,7 @@ fn main() -> Result<()> {
     fs::write(
         package.join("THIRD-PARTY-NOTICES.txt"),
         format!(
-            "Whale includes the separately distributed Xray-core engine under MPL 2.0.\n\
+            "Brewhale includes the separately distributed Xray-core engine under MPL 2.0.\n\
          Corresponding Xray source: https://github.com/XTLS/Xray-core/tree/v{core_version}\n\
          The license text is in licenses/xray/LICENSE. Individual dependency license\n\
          and attribution notices are retained under licenses/. The dependency index\n\

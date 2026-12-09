@@ -10,7 +10,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 
-gpui_kit::actions!(whale_editor, [CancelEditor, SaveEditor]);
+gpui_kit::actions!(brewhale_editor, [CancelEditor, SaveEditor]);
 
 #[derive(Clone)]
 pub enum EditorKind {
@@ -602,7 +602,9 @@ impl Render for Editor {
                     .when(Self::selected(&self.rule_type, cx) == "path", |fields| {
                         fields.child(div().flex().child(
                             Self::button("choose-app", "Choose application…")
+                                .map(|b| super::theme::quiet_button(b, cx))
                                 .disabled(self.saving)
+                                .when(self.saving, |b| b.text_color(colors.disabled))
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.choose_file(window, cx)),
                                 ),
@@ -621,14 +623,16 @@ impl Render for Editor {
                     .child(
                         div().flex().child(
                             Self::button("choose-preset", "Choose file…")
+                                .map(|b| super::theme::quiet_button(b, cx))
                                 .disabled(self.saving)
+                                .when(self.saving, |b| b.text_color(colors.disabled))
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.choose_file(window, cx)),
                                 ),
                         ),
                     )
                     .child(Self::hint(
-                        "Use a Whale rules file, an HTTPS link, builtin:lan or builtin:ads.",
+                        "Use a Brewhale rules file, an HTTPS link, builtin:lan or builtin:ads.",
                         cx,
                     ));
             }
@@ -678,11 +682,11 @@ impl Render for Editor {
             }
         }
         div()
-            .id("whale-editor")
+            .id("brewhale-editor")
             .role(Role::Dialog)
             .aria_label(title)
             .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
-            .key_context("WhaleEditor")
+            .key_context("BrewhaleEditor")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &CancelEditor, window, cx| this.cancel(window, cx)))
             .on_action(
@@ -763,8 +767,9 @@ impl Render for Editor {
                             .gap(px(8.))
                             .child(
                                 Self::button("cancel-editor", "Cancel")
-                                    .custom(super::theme::quiet_button(cx))
+                                    .map(|b| super::theme::quiet_button(b, cx))
                                     .disabled(self.saving)
+                                    .when(self.saving, |b| b.text_color(colors.disabled))
                                     .on_click(
                                         cx.listener(|this, _, window, cx| this.cancel(window, cx)),
                                     ),
@@ -778,6 +783,6 @@ impl Render for Editor {
                             ),
                     ),
             )
-            .focus_trap("whale-editor-focus", &self.focus)
+            .focus_trap("brewhale-editor-focus", &self.focus)
     }
 }

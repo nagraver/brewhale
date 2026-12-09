@@ -32,7 +32,7 @@ fn match_name(kind: &str) -> &str {
     }
 }
 
-impl Whale {
+impl Brewhale {
     pub(super) fn routing(&self, snapshot: &Snapshot, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let default_selector = div().w(px(240.)).child(
@@ -68,14 +68,13 @@ impl Whale {
             let selected = *action == active;
             let action = (*action).to_owned();
             tabs = tabs.child(
-                control(SharedString::from(format!("routing-tab-{action}")))
+                control(SharedString::from(format!("routing-tab-{action}")), cx)
                     .accessibility_label(format!("{} rules: {count}", route_name(&action)))
                     .label(format!("{}  {count}", route_name(&action)))
                     .w(px(112.))
-                    .custom(theme::quiet_button(cx))
                     .selected(selected)
                     .when(selected, |b| {
-                        b.bg(colors.selected).text_color(colors.accent)
+                        b.bg(colors.selected).text_color(colors.selected_text())
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.routing_action = Some(action.clone());
@@ -91,10 +90,10 @@ impl Whale {
             .child(tabs)
             .child(div().flex_1())
             .child(
-                control("add-rule")
+                control("add-rule", cx)
                     .label("Add rule")
                     .w(px(120.))
-                    .disabled(self.busy.is_some())
+                    .disabled_style(self.busy.is_some(), cx)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_editor(
                             EditorKind::Rule {
@@ -136,7 +135,7 @@ impl Whale {
             let collapse_key = format!("routing-type:{active}:{family}");
             let expanded = !self.collapsed.contains(&collapse_key);
             list = list.child(
-                control(SharedString::from(format!("collapse-{collapse_key}")))
+                control(SharedString::from(format!("collapse-{collapse_key}")), cx)
                     .accessibility_label(format!(
                         "{} {family}",
                         if expanded { "Collapse" } else { "Expand" }
@@ -145,7 +144,6 @@ impl Whale {
                     .h(px(44.))
                     .rounded(px(0.))
                     .px(px(20.))
-                    .custom(theme::quiet_button(cx))
                     .child(
                         row()
                             .w_full()
@@ -220,11 +218,10 @@ impl Whale {
                                 .child((index + 1).to_string()),
                         )
                         .child(
-                            control(("remove-rule", index))
+                            control(("remove-rule", index), cx)
                                 .label("Remove")
                                 .w(px(104.))
-                                .custom(theme::quiet_button(cx))
-                                .disabled(self.busy.is_some())
+                                .disabled_style(self.busy.is_some(), cx)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.confirm(
                                         "Remove rule".into(),

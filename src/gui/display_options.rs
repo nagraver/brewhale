@@ -1,6 +1,6 @@
 use super::*;
 
-impl Whale {
+impl Brewhale {
     pub(super) fn subscription_display_options(
         &self,
         window: &Window,
@@ -85,9 +85,9 @@ impl Whale {
                             .child(format!("{visible} of {} fields shown", Field::ALL.len())),
                     )
                     .child(
-                        control("show-all-subscription-fields")
+                        control("show-all-subscription-fields", cx)
                             .label("Show all")
-                            .disabled(visible == Field::ALL.len())
+                            .disabled_style(visible == Field::ALL.len(), cx)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.display_save_error = this
                                     .subscription_display
@@ -97,9 +97,9 @@ impl Whale {
                             })),
                     )
                     .child(
-                        control("hide-all-subscription-fields")
+                        control("hide-all-subscription-fields", cx)
                             .label("Hide all")
-                            .disabled(visible == 0)
+                            .disabled_style(visible == 0, cx)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.display_save_error = this
                                     .subscription_display
@@ -130,7 +130,7 @@ impl Whale {
             })
             .child(
                 row().flex_shrink_0().justify_end().child(
-                    control("close-display-options")
+                    control("close-display-options", cx)
                         .label("Done")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.display_options_open = false;

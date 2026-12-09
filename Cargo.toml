@@ -1,26 +1,26 @@
 [package]
-name = "whale"
-version = "0.7.2"
+name = "brewhale"
+version = "0.7.3"
 edition = "2024"
 rust-version = "1.100"
 description = "Native macOS VPN control plane for Xray"
 publish = false
 
 [lib]
-name = "whale"
+name = "brewhale"
 path = "src/lib.rs"
 
 [[bin]]
-name = "whale"
-path = "src/bin/whale.rs"
+name = "brewhale"
+path = "src/bin/brewhale.rs"
 
 [[bin]]
-name = "whale-helper"
-path = "src/bin/whale-helper.rs"
+name = "brewhale-helper"
+path = "src/bin/brewhale-helper.rs"
 
 [[bin]]
-name = "whale-gui"
-path = "src/bin/whale-gui.rs"
+name = "brewhale-gui"
+path = "src/bin/brewhale-gui.rs"
 required-features = ["gui"]
 
 [features]

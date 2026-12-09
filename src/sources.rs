@@ -76,7 +76,7 @@ fn download(raw: &str, limit: u64) -> Result<(Vec<u8>, HeaderMap)> {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
-        .user_agent(format!("whale/{}", crate::VERSION))
+        .user_agent(format!("brewhale/{}", crate::VERSION))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() < 10 && source_url(attempt.url().as_str()).is_ok() {
                 attempt.follow()
@@ -405,7 +405,7 @@ fn validate_asset_with_engine(
     let core = crate::service::core_path(core)
         .context("Xray is required to validate downloaded geodata")?;
     let temp = tempfile::Builder::new()
-        .prefix("whale-geodata-check-")
+        .prefix("brewhale-geodata-check-")
         .tempdir_in("/private/tmp")?;
     let mut rule = json!({"type":"field","outboundTag":"direct"});
     rule[if kind == "geoip" { "ip" } else { "domain" }] =

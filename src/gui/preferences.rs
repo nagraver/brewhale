@@ -70,7 +70,7 @@ pub(super) fn update<R>(
     if !metadata.is_file() || metadata.nlink() != 1 {
         return Err("The appearance settings lock must be a regular file.".into());
     }
-    // Two copies of Whale can be open during an update. Lock the whole read/merge/
+    // Two copies of Brewhale can be open during an update. Lock the whole read/merge/
     // replace transaction, and fail immediately instead of blocking the UI thread.
     lock.try_lock().map_err(|_| {
         "Appearance settings are busy or could not be locked. Try again.".to_string()

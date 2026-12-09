@@ -3,7 +3,9 @@ use super::{
     preferences,
 };
 use gpui_kit::component::{
-    Sizable, Theme, ThemeMode, button::ButtonCustomVariant, scroll::ScrollbarMode,
+    Disableable, Sizable, Theme, ThemeMode,
+    button::{Button, ButtonCustomVariant, ButtonVariants},
+    scroll::ScrollbarMode,
 };
 use gpui_kit::{App, Entity, Global, Hsla, Rgba, SharedString, prelude::*, px, rgb, rgba};
 use serde::Deserialize;
@@ -20,8 +22,8 @@ use std::{
 const MAX_FILE_BYTES: usize = 1024 * 1024;
 const MAX_FAMILY_THEMES: usize = 64;
 const MAX_LOCAL_FILES: usize = 128;
-const DARK_ID: &str = "whale-dark";
-const LIGHT_ID: &str = "whale-light";
+const DARK_ID: &str = "brewhale-dark";
+const LIGHT_ID: &str = "brewhale-light";
 
 pub const CONTROL_RADIUS: f32 = 10.;
 pub const PANEL_RADIUS: f32 = 14.;
@@ -56,6 +58,14 @@ pub struct Palette {
 impl Global for Palette {}
 
 impl Palette {
+    pub fn selected_text(self) -> Hsla {
+        contrast_text(self.element.blend(self.selected))
+    }
+
+    fn hover_text(self) -> Hsla {
+        contrast_text(self.element.blend(self.button_hover))
+    }
+
     fn dark() -> Self {
         Self {
             background: rgb(0x1e222a).into(),
@@ -64,15 +74,16 @@ impl Palette {
             elevated: rgb(0x303743).into(),
             element: rgb(0x2b313c).into(),
             hover: rgb(0x292f37).into(),
-            button_hover: rgb(0x44635a).into(),
-            selected: rgb(0x344c46).into(),
+            // Sampled from the light body of assets/app-icon.png in sRGB.
+            button_hover: rgb(0xd0f7ee).into(),
+            selected: rgb(0xc1f3e7).into(),
             border: rgb(0x3a4351).into(),
             border_variant: rgb(0x2c333e).into(),
             text: rgb(0xd9dfe8).into(),
             muted: rgb(0xa1aab8).into(),
             disabled: rgb(0x737d8c).into(),
-            accent: rgb(0xb2f3df).into(),
-            accent_text: rgb(0x15362d).into(),
+            accent: rgb(0xc1f3e7).into(),
+            accent_text: rgb(0x101820).into(),
             success: rgb(0x79d7c5).into(),
             success_bg: rgb(0x304e49).into(),
             error: rgb(0xf18b91).into(),
@@ -90,14 +101,14 @@ impl Palette {
             elevated: rgb(0xffffff).into(),
             element: rgb(0xedf0f4).into(),
             hover: rgb(0xe7ecef).into(),
-            button_hover: rgb(0xc9eadb).into(),
-            selected: rgb(0xdff4e9).into(),
+            button_hover: rgb(0xd0f7ee).into(),
+            selected: rgb(0xc1f3e7).into(),
             border: rgb(0xc2cad5).into(),
             border_variant: rgb(0xdbe1e9).into(),
             text: rgb(0x242b36).into(),
             muted: rgb(0x596574).into(),
             disabled: rgb(0x8a949f).into(),
-            accent: rgb(0x256c59).into(),
+            accent: rgb(0x236b60).into(),
             accent_text: rgb(0xffffff).into(),
             success: rgb(0x167466).into(),
             success_bg: rgb(0xd3eae4).into(),
@@ -116,12 +127,32 @@ pub fn palette(cx: &App) -> Palette {
 }
 
 /// Keep actionable controls distinct from the subtle hover of a whole list row.
-pub fn quiet_button(cx: &App) -> ButtonCustomVariant {
+pub fn quiet_button(button: Button, cx: &App) -> Button {
     let p = palette(cx);
-    ButtonCustomVariant::new(cx)
-        .foreground(p.text)
-        .hover(p.button_hover)
-        .active(p.selected)
+    button
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .foreground(p.selected_text())
+                .hover_foreground(p.hover_text())
+                .hover(p.button_hover)
+                .active(p.selected),
+        )
+        // The instance style supplies the resting label; pressed/hover colors
+        // are applied by the component's interactive states over that style.
+        .text_color(p.text)
+}
+
+pub trait ButtonStateExt {
+    fn disabled_style(self, disabled: bool, cx: &App) -> Self;
+}
+
+impl ButtonStateExt for Button {
+    fn disabled_style(self, disabled: bool, cx: &App) -> Self {
+        // Explicit resting/selected text overrides the component's disabled
+        // foreground too, so apply this after the button's other colors.
+        self.disabled(disabled)
+            .when(disabled, |button| button.text_color(palette(cx).disabled))
+    }
 }
 
 /// A shared trigger and list size for every setting that chooses a value.
@@ -168,7 +199,7 @@ impl ThemeCatalog {
                 Entry {
                     choice: ThemeChoice {
                         id: DARK_ID.into(),
-                        name: "Whale Dark".into(),
+                        name: "Brewhale Dark".into(),
                     },
                     colors: Palette::dark(),
                     mode: ThemeMode::Dark,
@@ -176,7 +207,7 @@ impl ThemeCatalog {
                 Entry {
                     choice: ThemeChoice {
                         id: LIGHT_ID.into(),
-                        name: "Whale Light".into(),
+                        name: "Brewhale Light".into(),
                     },
                     colors: Palette::light(),
                     mode: ThemeMode::Light,
@@ -203,18 +234,24 @@ impl ThemeCatalog {
                 if let Some(selected) = settings.get("theme") {
                     if let Some(id) = selected
                         .as_str()
+                        // Keep existing theme choices without rewriting preferences on launch.
+                        .map(|id| match id {
+                            "whale-dark" => DARK_ID,
+                            "whale-light" => LIGHT_ID,
+                            id => id,
+                        })
                         .filter(|id| catalog.entries.iter().any(|e| e.choice.id == *id))
                     {
                         catalog.selected = id.into();
                     } else {
                         catalog.warning =
-                            Some("The saved theme is unavailable. Using Whale Dark.".into());
+                            Some("The saved theme is unavailable. Using Brewhale Dark.".into());
                     }
                 }
             }
             Err(_) => {
                 catalog.warning =
-                    Some("Appearance settings could not be read. Using Whale Dark.".into())
+                    Some("Appearance settings could not be read. Using Brewhale Dark.".into())
             }
         }
         catalog.refresh_choices();
@@ -580,18 +617,20 @@ fn apply_component_theme(theme: &mut Theme, p: Palette) {
     set!(p.element; button, button_secondary, secondary, muted, skeleton, switch);
     set!(p.button_hover; button_hover, button_secondary_hover, secondary_hover);
     set!(p.hover; list_hover, table_hover);
-    set!(p.selected; accent, button_active, button_secondary_active, secondary_active, selection,
+    set!(p.selected; accent, button_active, button_secondary_active, secondary_active,
         list_active, table_active, sidebar_accent, sidebar_primary, drop_target);
+    set!(p.selected.opacity(0.28); selection);
     set!(p.border; border, input, window_border);
     set!(p.muted.opacity(0.55); scrollbar_thumb);
     set!(p.border_variant; sidebar_border, title_bar_border, status_bar_border, table_row_border, chart_grid);
     set!(p.text; foreground, button_foreground, button_secondary_foreground, secondary_foreground,
         popover_foreground, group_box_foreground, sidebar_foreground,
-        sidebar_accent_foreground, sidebar_primary_foreground, tab_active_foreground, table_head_foreground,
+        tab_active_foreground, table_head_foreground,
         table_foot_foreground, switch_thumb);
     set!(p.muted; muted_foreground, tab_foreground, description_list_label_foreground, scrollbar_thumb_hover);
     set!(p.panel; description_list_label);
-    set!(p.accent; accent_foreground, primary, button_primary, info, button_info, caret, ring, link, link_hover,
+    set!(p.selected_text(); accent_foreground, sidebar_accent_foreground, sidebar_primary_foreground);
+    set!(p.accent; primary, button_primary, info, button_info, caret, ring, link, link_hover,
         link_active, drag_border, list_active_border, table_active_border, list_highlight_foreground,
         progress_bar, slider_bar, slider_thumb);
     set!(p.accent_text; primary_foreground, button_primary_foreground, info_foreground, button_info_foreground);

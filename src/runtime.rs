@@ -65,7 +65,7 @@ pub struct CommandOutput {
 }
 
 /// Internal engine authorization entry point; the controller supplies stdin.
-const ENGINE_AUTHORIZATION: &[u8] = b"whale-engine-start-v1\n";
+const ENGINE_AUTHORIZATION: &[u8] = b"brewhale-engine-start-v1\n";
 pub fn engine_entry(core: &Path, config: &Path, assets: &Path) -> Result<()> {
     let mut token = vec![0_u8; ENGINE_AUTHORIZATION.len()];
     std::io::stdin()
@@ -404,7 +404,7 @@ pub fn validate_config(
 ) -> Result<()> {
     crate::config::validate_state(state)?;
     let temporary = tempfile::Builder::new()
-        .prefix("whale-validation-")
+        .prefix("brewhale-validation-")
         .tempdir_in("/private/tmp")?;
     let assets = temporary.path().join("geodata");
     copy_assets(profile, state, &assets)?;
@@ -907,8 +907,7 @@ fn candidate(core: &Path, profile: &Path, runtime: &Path, state: &State) -> Resu
     let assets = runtime.join("geodata");
     copy_assets(profile, state, &assets)?;
     let mut config = crate::config::generate(&resolved, "tun", 2180)?;
-    config["api"] =
-        json!({"tag":"whale-api","listen":runtime.join("api.sock"),"services":["RoutingService"]});
+    config["api"] = json!({"tag":"brewhale-api","listen":runtime.join("api.sock"),"services":["RoutingService"]});
     test_config(core, &config, runtime, &assets)?;
     Ok((resolved, config))
 }
@@ -933,7 +932,7 @@ fn preflight(
     probe_state.presets.clear();
     probe_state.default_route = "proxy".into();
     let mut config = crate::config::generate(&probe_state, "proxy", port)?;
-    config["api"] = json!({"tag":"whale-api","listen":directory.path().join("api.sock"),"services":["RoutingService"]});
+    config["api"] = json!({"tag":"brewhale-api","listen":directory.path().join("api.sock"),"services":["RoutingService"]});
     if let Some(inbounds) = config["inbounds"].as_array_mut() {
         inbounds.truncate(1);
     }
@@ -1105,7 +1104,7 @@ fn reconnect_request(runtime: &Path) -> Option<String> {
 pub fn serve(profile: &Path, core: &Path, runtime: &Path, uid: u32) -> Result<()> {
     crate::service::check_runtime(profile, runtime, uid)?;
     let parent = unsafe { libc::getppid() };
-    let expected_parent = std::env::var("WHALE_CONTROLLER_PID")
+    let expected_parent = std::env::var("BREWHALE_CONTROLLER_PID")
         .ok()
         .and_then(|value| value.parse::<i32>().ok());
     if expected_parent != Some(parent) || parent <= 1 {

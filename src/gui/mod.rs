@@ -32,10 +32,13 @@ use std::{
     time::{Duration, Instant},
 };
 use subscription_info::{DisplayPreferences, Field};
-use theme::{CONTROL_RADIUS, DIALOG_RADIUS, PANEL_RADIUS, SCROLL_GUTTER, ThemeCatalog, palette};
+use theme::{
+    ButtonStateExt, CONTROL_RADIUS, DIALOG_RADIUS, PANEL_RADIUS, SCROLL_GUTTER, ThemeCatalog,
+    palette,
+};
 
 gpui_kit::actions!(
-    whale_ui,
+    brewhale_ui,
     [
         Quit,
         Hide,
@@ -90,7 +93,7 @@ struct Confirmation {
     message: String,
     work: Work,
 }
-struct Whale {
+struct Brewhale {
     backend: Backend,
     page: Page,
     snapshot: Option<Snapshot>,
@@ -127,7 +130,7 @@ struct Whale {
     _events: Vec<Subscription>,
     _poll: Task<()>,
 }
-impl Drop for Whale {
+impl Drop for Brewhale {
     fn drop(&mut self) {
         if let Some(cancel) = &self.ping_cancel {
             cancel.store(true, Ordering::Relaxed);
@@ -135,7 +138,7 @@ impl Drop for Whale {
     }
 }
 
-impl Whale {
+impl Brewhale {
     fn new(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let themes = ThemeCatalog::load(&backend.home);
         let (subscription_display, display_error) = match DisplayPreferences::load(&backend.home) {
@@ -593,23 +596,23 @@ impl Whale {
         work: Work,
         cx: &mut Context<Self>,
     ) -> Button {
-        control(id)
+        control(id, cx)
             .label(label)
-            .disabled(self.busy.is_some())
+            .disabled_style(self.busy.is_some(), cx)
             .on_click(
                 cx.listener(move |this, _, _, cx| this.work("Updating…", work.clone(), false, cx)),
             )
     }
     fn select_button(&self, id: String, selected: bool, cx: &mut Context<Self>) -> Button {
-        control(SharedString::from(format!("select-{id}")))
+        control(SharedString::from(format!("select-{id}")), cx)
             .label(if selected { "Selected" } else { "Select" })
             .w(px(112.))
-            .custom(theme::quiet_button(cx))
             .selected(selected)
             .when(selected && self.busy.is_none(), |b| {
-                b.bg(palette(cx).selected).text_color(palette(cx).accent)
+                b.bg(palette(cx).selected)
+                    .text_color(palette(cx).selected_text())
             })
-            .disabled(self.busy.is_some())
+            .disabled_style(self.busy.is_some(), cx)
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !selected {
                     this.command("Selecting server…", vec!["use".into(), id.clone()], cx);
@@ -691,13 +694,12 @@ impl Whale {
                         .label(if s.selected == "auto" { "Auto selected" } else { "Auto select" })
                         .w(px(136.))
                         .tooltip("Connects to an available server and checks latency in the background.")
-                        .disabled(self.busy.is_some() || s.nodes.is_empty()))
+                        .disabled_style(self.busy.is_some() || s.nodes.is_empty(), cx))
                     .child(self.button("connect", if can_disconnect { "Disconnect" } else { "Connect" },
                         Work::Tunnel(if can_disconnect { "down" } else { "up" }.into()), cx)
                         .w(px(160.)).h(px(48.))
-                        .when(!can_disconnect, |b| b.custom(theme::quiet_button(cx)
-                            .color(colors.accent).foreground(colors.accent)))
-                        .disabled(self.busy.is_some() || stopping || (!can_disconnect && (s.nodes.is_empty() || self.status_error.is_some()))))))
+                        .when(!can_disconnect, |b| b.primary().text_color(colors.accent_text))
+                        .disabled_style(self.busy.is_some() || stopping || (!can_disconnect && (s.nodes.is_empty() || self.status_error.is_some())), cx))))
             .when_some(s.tun.error.clone().filter(|s| !s.is_empty()), |d, error| {
                 d.child(div().text_size(px(14.)).text_color(colors.warning).child(error))
             })
@@ -735,14 +737,13 @@ impl Whale {
                 .gap_2()
                 .bg(palette(cx).panel)
                 .child(
-                    control(SharedString::from(format!("collapse-{key}")))
+                    control(SharedString::from(format!("collapse-{key}")), cx)
                         .w(px(40.))
                         .icon(if expanded {
                             UiIcon::ChevronDown
                         } else {
                             UiIcon::ChevronRight
                         })
-                        .custom(theme::quiet_button(cx))
                         .tooltip(if expanded {
                             "Collapse subscription"
                         } else {
@@ -780,30 +781,27 @@ impl Whale {
                         ),
                 )
                 .child(
-                    control(SharedString::from(format!("ping-sub-{key}")))
+                    control(SharedString::from(format!("ping-sub-{key}")), cx)
                         .label("Ping")
-                        .custom(theme::quiet_button(cx))
-                        .disabled(
+                        .disabled_style(
                             self.busy.is_some()
                                 || self.ping_cancel.is_some()
                                 || sub.nodes.is_empty(),
+                            cx,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.ping(Some(ping_key.clone()), None, cx)
                         })),
                 )
-                .child(
-                    self.button(
-                        SharedString::from(format!("update-sub-{key}")),
-                        "Update",
-                        Work::Command(
-                            vec!["sub".into(), "update".into(), "--".into(), key.clone()],
-                            None,
-                        ),
-                        cx,
-                    )
-                    .custom(theme::quiet_button(cx)),
-                )
+                .child(self.button(
+                    SharedString::from(format!("update-sub-{key}")),
+                    "Update",
+                    Work::Command(
+                        vec!["sub".into(), "update".into(), "--".into(), key.clone()],
+                        None,
+                    ),
+                    cx,
+                ))
                 .child(self.subscription_menu(key.clone(), sub.name.clone(), cx));
             let mut group = card(cx)
                 .id(SharedString::from(format!("subscription-{key}")))
@@ -900,11 +898,13 @@ impl Whale {
                                     .child(latency),
                             )
                             .child(
-                                control(SharedString::from(format!("ping-{key}-{id}")))
+                                control(SharedString::from(format!("ping-{key}-{id}")), cx)
                                     .label("Ping")
-                                    .custom(theme::quiet_button(cx))
                                     .w(px(72.))
-                                    .disabled(self.busy.is_some() || self.ping_cancel.is_some())
+                                    .disabled_style(
+                                        self.busy.is_some() || self.ping_cancel.is_some(),
+                                        cx,
+                                    )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.ping(Some(ping_key.clone()), Some(ping_id.clone()), cx)
                                     })),
@@ -937,17 +937,17 @@ impl Whale {
                     .flex_shrink_0()
                     .gap(px(12.))
                     .child(
-                        control("ping-all")
+                        control("ping-all", cx)
                             .w(px(136.))
-                            .custom(theme::quiet_button(cx))
                             .label(if self.ping_cancel.is_some() {
                                 "Stop"
                             } else {
                                 "Ping all"
                             })
-                            .disabled(
+                            .disabled_style(
                                 self.ping_cancel.is_none()
                                     && (self.busy.is_some() || s.nodes.is_empty()),
+                                cx,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.ping_cancel.is_some() {
@@ -958,10 +958,10 @@ impl Whale {
                             })),
                     )
                     .child(
-                        control("add-sub")
+                        control("add-sub", cx)
                             .label("Add subscription")
                             .w(px(160.))
-                            .disabled(self.busy.is_some())
+                            .disabled_style(self.busy.is_some(), cx)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_editor(EditorKind::SubscriptionAdd, window, cx)
                             })),
@@ -1016,11 +1016,14 @@ impl Whale {
                                 cx,
                             )
                             .w(px(112.))
-                            .custom(theme::quiet_button(cx))
                             .selected(preset.enabled)
-                            .when(preset.enabled && self.busy.is_none(), |b| {
-                                b.bg(palette(cx).selected).text_color(palette(cx).accent)
-                            }),
+                            .when(
+                                preset.enabled && self.busy.is_none(),
+                                |b| {
+                                    b.bg(palette(cx).selected)
+                                        .text_color(palette(cx).selected_text())
+                                },
+                            ),
                         )
                         .child(
                             column().flex_1().gap_1().child(preset.name.clone()).child(
@@ -1051,10 +1054,9 @@ impl Whale {
                             cx,
                         ))
                         .child(
-                            control(("remove-preset", index))
+                            control(("remove-preset", index), cx)
                                 .label("Remove")
-                                .custom(theme::quiet_button(cx))
-                                .disabled(self.busy.is_some())
+                                .disabled_style(self.busy.is_some(), cx)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.confirm(
                                         "Remove preset".into(),
@@ -1091,9 +1093,9 @@ impl Whale {
                     .mr(px(SCROLL_GUTTER))
                     .gap_2()
                     .child(
-                        control("add-preset")
+                        control("add-preset", cx)
                             .label("Add preset")
-                            .disabled(self.busy.is_some())
+                            .disabled_style(self.busy.is_some(), cx)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_editor(EditorKind::Preset, window, cx)
                             })),
@@ -1140,9 +1142,9 @@ impl Whale {
             )
             .child(
                 row().child(
-                    control("edit-dns")
+                    control("edit-dns", cx)
                         .label("Edit DNS")
-                        .disabled(self.busy.is_some())
+                        .disabled_style(self.busy.is_some(), cx)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_editor(
                                 EditorKind::Dns {
@@ -1210,7 +1212,7 @@ impl Whale {
             .child(div().flex_shrink_0().text_size(px(14.)).text_color(muted(cx)).whitespace_normal()
                 .child("Provider information is received when the subscription refreshes. Missing values are not treated as unlimited."))
             .child(row().flex_shrink_0().justify_between()
-                .child(control("details-display-options").label("Display options…").custom(theme::quiet_button(cx))
+                .child(control("details-display-options", cx).label("Display options…")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.subscription_details = None;
                         this.display_options_open = true;
@@ -1218,7 +1220,7 @@ impl Whale {
                         this.focus_modal = true;
                         cx.notify();
                     })))
-                .child(control("close-subscription-information").label("Done")
+                .child(control("close-subscription-information", cx).label("Done")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.subscription_details = None;
                         window.focus(&this.focus, cx);
@@ -1249,7 +1251,7 @@ impl Whale {
                                 .title_prefix("Theme: "),
                         ),
                     )
-                    .child(control("import-theme").label("Import theme…").on_click(
+                    .child(control("import-theme", cx).label("Import theme…").on_click(
                         cx.listener(|this, _, window, cx| this.import_theme(window, cx)),
                     )),
             )
@@ -1266,16 +1268,16 @@ impl Whale {
             .child(card(cx).child(heading("Subscription information"))
                 .child(div().text_size(px(14.)).text_color(colors.muted)
                     .child("Choose the details shown on Servers. All available information stays in subscription details."))
-                .child(row().child(control("subscription-display-settings").label("Choose visible fields…")
+                .child(row().child(control("subscription-display-settings", cx).label("Choose visible fields…")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.display_options_open = true;
                         this.display_save_error = None;
                         this.focus_modal = true;
                         cx.notify();
                     })))))
-            .child(card(cx).child(heading("Application")).child(format!("Whale {}", s.version))
+            .child(card(cx).child(heading("Application")).child(format!("Brewhale {}", s.version))
                 .child(div().text_size(px(14.)).text_color(colors.muted).child(s.home.clone()))
-                .child(row().child(control("open-profile").label("Open profile folder").custom(theme::quiet_button(cx))
+                .child(row().child(control("open-profile", cx).label("Open profile folder")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         match url::Url::from_directory_path(&home) {
                             Ok(url) => cx.open_url(url.as_str()),
@@ -1291,26 +1293,27 @@ impl Whale {
                     if s.geodata.as_ref().is_some_and(|g| g.contains_key("geosite")) { "Installed" } else { "Not installed" })))
                 .child(row().gap_2()
                     .child(self.button("update-geodata", "Update databases", Work::Command(vec!["geodata".into(), "update".into()], None), cx))
-                    .child(control("edit-geodata").label("Configure sources").custom(theme::quiet_button(cx)).disabled(self.busy.is_some())
+                    .child(control("edit-geodata", cx).label("Configure sources").disabled_style(self.busy.is_some(), cx)
                         .on_click(cx.listener(move |this, _, window, cx| this.open_editor(EditorKind::Geodata { snapshot: snapshot.clone() }, window, cx))))))
             .child(card(cx).child(heading("System service"))
                 .child(div().text_size(px(14.)).text_color(colors.muted).child(if s.tun.installed.unwrap_or(false) {
                     "The VPN keeps running when this window is closed."
                 } else { "The system helper will be installed when you connect." }))
                 .child(row().gap_2()
-                    .child(self.button("install-service", "Install helper", Work::Tunnel("install".into()), cx).disabled(s.tun.active() || self.busy.is_some()))
-                    .child(self.button("recover-dns", "Recover DNS", Work::Tunnel("recover".into()), cx).disabled(s.tun.active() || self.busy.is_some()))
-                    .child(control("uninstall").label("Uninstall service").custom(theme::quiet_button(cx)).text_color(colors.error).disabled(self.busy.is_some())
+                    .child(self.button("install-service", "Install helper", Work::Tunnel("install".into()), cx).disabled_style(s.tun.active() || self.busy.is_some(), cx))
+                    .child(self.button("recover-dns", "Recover DNS", Work::Tunnel("recover".into()), cx).disabled_style(s.tun.active() || self.busy.is_some(), cx))
+                    .child(control("uninstall", cx).label("Uninstall service").text_color(colors.error).disabled_style(self.busy.is_some(), cx)
                         .on_click(cx.listener(|this, _, _, cx| this.confirm("Uninstall service".into(), "Disconnect the VPN and remove its system service? Your profile will be kept.".into(), Work::Tunnel("uninstall".into()), cx))))))
             .into_any_element()
     }
 }
-fn control(id: impl Into<ElementId>) -> Button {
+fn control(id: impl Into<ElementId>, cx: &App) -> Button {
     Button::new(id)
         .large()
         .h(px(40.))
         .text_size(px(16.))
         .rounded(px(CONTROL_RADIUS))
+        .map(|b| theme::quiet_button(b, cx))
 }
 fn updated_label(timestamp: f64) -> String {
     let now = std::time::SystemTime::now()
@@ -1359,7 +1362,7 @@ fn heading(text: &'static str) -> Div {
         .child(text)
 }
 
-impl Render for Whale {
+impl Render for Brewhale {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(kind) = self.pending_editor.take() {
             self.open_editor(kind, window, cx);
@@ -1388,16 +1391,17 @@ impl Render for Whale {
             Page::Settings,
         ] {
             sidebar = sidebar.child(
-                control(page.name())
+                control(page.name(), cx)
                     .accessibility_label(page.name())
                     .child(div().w_full().text_size(px(16.)).child(page.name()))
                     .w_full()
                     .h(px(44.))
                     .justify_start()
-                    .custom(theme::quiet_button(cx))
                     .selected(self.page == page)
                     .when(self.page == page, |b| {
-                        b.bg(palette(cx).element).font_weight(FontWeight::MEDIUM)
+                        b.bg(palette(cx).selected)
+                            .text_color(palette(cx).selected_text())
+                            .font_weight(FontWeight::MEDIUM)
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.page = page;
@@ -1416,7 +1420,7 @@ impl Render for Whale {
         } else {
             div()
                 .text_color(muted(cx))
-                .child("Loading Whale…")
+                .child("Loading Brewhale…")
                 .into_any_element()
         };
         let mut main = column()
@@ -1433,27 +1437,26 @@ impl Render for Whale {
                     .gap_3()
                     .child(div().flex_1().text_color(palette(cx).warning).child(error))
                     .child(
-                        control("retry-status")
+                        control("retry-status", cx)
                             .label("Retry")
                             .on_click(cx.listener(|this, _, _, _| this.refresh())),
                     ),
             );
         }
         if let Some(error) = self.error.clone() {
-            main = main.child(
-                row()
-                    .mr(px(SCROLL_GUTTER))
-                    .gap_3()
-                    .child(div().flex_1().text_color(palette(cx).error).child(error))
-                    .child(
-                        control("dismiss-error")
-                            .label("Dismiss")
-                            .on_click(cx.listener(|this, _, _, cx| {
+            main =
+                main.child(
+                    row()
+                        .mr(px(SCROLL_GUTTER))
+                        .gap_3()
+                        .child(div().flex_1().text_color(palette(cx).error).child(error))
+                        .child(control("dismiss-error", cx).label("Dismiss").on_click(
+                            cx.listener(|this, _, _, cx| {
                                 this.error = None;
                                 cx.notify();
-                            })),
-                    ),
-            );
+                            }),
+                        )),
+                );
         }
         main = main.child(div().flex_1().min_h_0().child(content));
         let modal_open = self.editor.is_some()
@@ -1520,7 +1523,7 @@ impl Render for Whale {
                 });
         }
         let mut root = row()
-            .id("whale-root")
+            .id("brewhale-root")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Refresh, _, _| this.refresh()))
             .on_action(cx.listener(|_, _: &MinimizeWindow, window, _| {
@@ -1570,7 +1573,7 @@ impl Render for Whale {
             root = root.child(
                 self.overlay(cx)
                     .id("confirmation-overlay")
-                    .key_context("WhaleModal")
+                    .key_context("BrewhaleModal")
                     .track_focus(&self.modal_focus)
                     .focus_trap("confirmation-trap", &self.modal_focus)
                     .child(
@@ -1592,7 +1595,7 @@ impl Render for Whale {
                                 row()
                                     .justify_end()
                                     .gap_2()
-                                    .child(control("cancel-confirm").label("Cancel").on_click(
+                                    .child(control("cancel-confirm", cx).label("Cancel").on_click(
                                         cx.listener(|this, _, window, cx| {
                                             this.confirmation = None;
                                             window.focus(&this.focus, cx);
@@ -1600,8 +1603,11 @@ impl Render for Whale {
                                         }),
                                     ))
                                     .child(
-                                        control("accept-confirm").label(title).danger().on_click(
-                                            cx.listener(|this, _, window, cx| {
+                                        control("accept-confirm", cx)
+                                            .label(title)
+                                            .danger()
+                                            .text_color(cx.theme().danger_foreground)
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 if let Some(confirm) = this.confirmation.take() {
                                                     window.focus(&this.focus, cx);
                                                     this.work(
@@ -1611,55 +1617,55 @@ impl Render for Whale {
                                                         cx,
                                                     );
                                                 }
-                                            }),
-                                        ),
+                                            })),
                                     ),
                             ),
                     ),
             );
         }
         if let Some(details) = &self.details {
-            root = root.child(
-                self.overlay(cx)
-                    .id("details-overlay")
-                    .key_context("WhaleModal")
-                    .track_focus(&self.modal_focus)
-                    .focus_trap("details-trap", &self.modal_focus)
-                    .child(
-                        card(cx)
-                            .occlude()
-                            .w(px(620.))
-                            .rounded(px(DIALOG_RADIUS))
-                            .bg(colors.elevated)
-                            .max_h(px(500.))
-                            .child(heading("Rules"))
-                            .child(
-                                div()
-                                    .id("details-scroll")
-                                    .pr(px(SCROLL_GUTTER))
-                                    .overflow_y_scrollbar()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .text_size(px(14.))
-                                    .child(details.clone()),
-                            )
-                            .child(row().justify_end().child(
-                                control("close-details").label("Done").on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.details = None;
-                                        window.focus(&this.focus, cx);
-                                        cx.notify();
-                                    },
+            root =
+                root.child(
+                    self.overlay(cx)
+                        .id("details-overlay")
+                        .key_context("BrewhaleModal")
+                        .track_focus(&self.modal_focus)
+                        .focus_trap("details-trap", &self.modal_focus)
+                        .child(
+                            card(cx)
+                                .occlude()
+                                .w(px(620.))
+                                .rounded(px(DIALOG_RADIUS))
+                                .bg(colors.elevated)
+                                .max_h(px(500.))
+                                .child(heading("Rules"))
+                                .child(
+                                    div()
+                                        .id("details-scroll")
+                                        .pr(px(SCROLL_GUTTER))
+                                        .overflow_y_scrollbar()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .text_size(px(14.))
+                                        .child(details.clone()),
+                                )
+                                .child(row().justify_end().child(
+                                    control("close-details", cx).label("Done").on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.details = None;
+                                            window.focus(&this.focus, cx);
+                                            cx.notify();
+                                        }),
+                                    ),
                                 )),
-                            )),
-                    ),
-            );
+                        ),
+                );
         }
         if let Some(key) = &self.subscription_details {
             root = root.child(
                 self.overlay(cx)
                     .id("subscription-information-overlay")
-                    .key_context("WhaleModal")
+                    .key_context("BrewhaleModal")
                     .track_focus(&self.modal_focus)
                     .focus_trap("subscription-information-trap", &self.modal_focus)
                     .child(
@@ -1673,7 +1679,7 @@ impl Render for Whale {
             root = root.child(
                 self.overlay(cx)
                     .id("subscription-options-overlay")
-                    .key_context("WhaleModal")
+                    .key_context("BrewhaleModal")
                     .track_focus(&self.modal_focus)
                     .focus_trap("subscription-options-trap", &self.modal_focus)
                     .child(
@@ -1686,7 +1692,7 @@ impl Render for Whale {
         root
     }
 }
-impl Whale {
+impl Brewhale {
     fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
@@ -1747,7 +1753,7 @@ fn open_main(cx: &mut App) {
     let backend = match Backend::new() {
         Ok(backend) => backend,
         Err(error) => {
-            eprintln!("Whale: {error}");
+            eprintln!("Brewhale: {error}");
             cx.quit();
             return;
         }
@@ -1758,15 +1764,15 @@ fn open_main(cx: &mut App) {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(900.), px(600.))),
             titlebar: Some(TitlebarOptions {
-                title: Some("Whale".into()),
+                title: Some("Brewhale".into()),
                 ..TitleBar::title_bar_options()
             }),
             ..TitleBar::window_options()
         },
         cx,
-        move |window, cx| cx.new(|cx| Whale::new(backend, window, cx)),
+        move |window, cx| cx.new(|cx| Brewhale::new(backend, window, cx)),
     ) {
-        eprintln!("Whale: {error}");
+        eprintln!("Brewhale: {error}");
         cx.quit();
     }
     cx.activate(true);
@@ -1796,9 +1802,9 @@ pub fn run() {
             KeyBinding::new("cmd-r", Refresh, None),
             KeyBinding::new("cmd-w", CloseWindow, None),
             KeyBinding::new("cmd-,", OpenSettings, None),
-            KeyBinding::new("escape", DismissOverlay, Some("WhaleModal")),
-            KeyBinding::new("escape", editor::CancelEditor, Some("WhaleEditor")),
-            KeyBinding::new("cmd-enter", editor::SaveEditor, Some("WhaleEditor")),
+            KeyBinding::new("escape", DismissOverlay, Some("BrewhaleModal")),
+            KeyBinding::new("escape", editor::CancelEditor, Some("BrewhaleEditor")),
+            KeyBinding::new("cmd-enter", editor::SaveEditor, Some("BrewhaleEditor")),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &Hide, cx| cx.hide());
@@ -1806,15 +1812,15 @@ pub fn run() {
         cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
         cx.set_menus(vec![
             Menu {
-                name: "Whale".into(),
+                name: "Brewhale".into(),
                 items: vec![
                     MenuItem::action("Settings…", OpenSettings),
                     MenuItem::separator(),
-                    MenuItem::action("Hide Whale", Hide),
+                    MenuItem::action("Hide Brewhale", Hide),
                     MenuItem::action("Hide Others", HideOthers),
                     MenuItem::action("Show All", ShowAll),
                     MenuItem::separator(),
-                    MenuItem::action("Quit Whale", Quit),
+                    MenuItem::action("Quit Brewhale", Quit),
                 ],
                 disabled: false,
             },

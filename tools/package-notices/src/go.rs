@@ -126,7 +126,7 @@ fn parse_build_info(info: &str) -> Result<(String, Vec<Module>)> {
 
 fn copy_module(package: &Path, module: &Module) -> Result<()> {
     let work = tempfile::Builder::new()
-        .prefix("whale-license-module-")
+        .prefix("brewhale-license-module-")
         .tempdir()?;
     let output = process::output(
         Command::new("go")

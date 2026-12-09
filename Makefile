@@ -3,12 +3,12 @@ export MACOSX_DEPLOYMENT_TARGET := 13.0
 
 .PHONY: build app package clean
 build:
-	$(CARGO) build --release --locked --bin whale --bin whale-helper
+	$(CARGO) build --release --locked --bin brewhale --bin brewhale-helper
 	mkdir -p dist
-	cp target/release/whale target/release/whale-helper dist/
+	cp target/release/brewhale target/release/brewhale-helper dist/
 
 app: build
-	$(CARGO) build --release --locked --features gui --bin whale-gui
+	$(CARGO) build --release --locked --features gui --bin brewhale-gui
 	sh scripts/build-app.sh
 
 package: app

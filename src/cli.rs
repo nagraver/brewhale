@@ -14,15 +14,24 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub fn default_home() -> PathBuf {
-    for key in ["WHALE_HOME", "VCTL_HOME"] {
+    for key in ["BREWHALE_HOME", "WHALE_HOME", "VCTL_HOME"] {
         if let Some(path) = std::env::var_os(key).filter(|value| !value.is_empty()) {
             return PathBuf::from(path);
         }
     }
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/vctl")
+    let config = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config");
+    let current = config.join("brewhale");
+    let legacy = config.join("vctl");
+    // The running system helper identifies a profile by its canonical path.
+    // Keep an existing profile in place; new installations use the new name.
+    if !current.join("state.json").exists() && legacy.join("state.json").exists() {
+        legacy
+    } else {
+        current
+    }
 }
 #[derive(Parser)]
-#[command(name="whale", version=crate::VERSION, about="Whale VPN — manage settings in the macOS application")]
+#[command(name="brewhale", version=crate::VERSION, about="Brewhale VPN — manage settings in the macOS application")]
 struct PublicArgs {
     #[arg(long, global=true, default_value_os_t=default_home())]
     home: PathBuf,
@@ -36,7 +45,7 @@ enum PublicCommand {
     Status,
 }
 #[derive(Parser)]
-#[command(name="whale-helper", version=crate::VERSION, about="Whale internal application helper")]
+#[command(name="brewhale-helper", version=crate::VERSION, about="Brewhale internal application helper")]
 struct HelperArgs {
     #[arg(long, global=true, default_value_os_t=default_home())]
     home: PathBuf,
@@ -234,15 +243,15 @@ fn helper_path() -> Result<PathBuf> {
         .parent()
         .context("Application directory unavailable")?;
     for path in [
-        directory.join("whale-helper"),
-        directory.join("../libexec/whale-helper"),
-        directory.join("../MacOS/whale-helper"),
+        directory.join("brewhale-helper"),
+        directory.join("../libexec/brewhale-helper"),
+        directory.join("../MacOS/brewhale-helper"),
     ] {
         if path.is_file() {
             return Ok(path.canonicalize()?);
         }
     }
-    bail!("Whale helper is missing; reinstall the application")
+    bail!("Brewhale helper is missing; reinstall the application")
 }
 pub fn public_main() -> Result<()> {
     let args = PublicArgs::parse();
