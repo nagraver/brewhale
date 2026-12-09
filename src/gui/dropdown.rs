@@ -18,8 +18,7 @@ const MOTION: Duration = Duration::from_millis(150);
 const ROW_HEIGHT: f32 = 42.;
 type ActionHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
-// A keyboard cursor uses an inset text-colored line. Selection stays on the
-// outside accent outline, so both states remain visible at the same time.
+// A keyboard cursor uses an inset text-colored line, distinct from selection's fill.
 fn focus_outline(radius: f32, color: Hsla) -> Div {
     div()
         .absolute()
@@ -224,24 +223,26 @@ impl SelectState<Vec<SharedString>> {
                 .gap_2()
                 .px(px(10.))
                 .rounded(px(8.))
-                // Reserve the outline in every state, keeping labels aligned.
+                // Keep the same inset in every state, keeping labels aligned.
                 .border_2()
-                .border_color(if checked {
-                    colors.accent
-                } else {
-                    colors.accent.opacity(0.)
-                })
+                .border_color(colors.border.opacity(0.))
                 .text_size(px(16.))
                 .text_color(if destructive {
                     colors.error
+                } else if checked {
+                    colors.selected_text()
+                } else if highlighted {
+                    colors.hover_text()
                 } else {
                     colors.text
                 })
-                .when(highlighted, |d| {
+                .when(checked || highlighted, |d| {
                     d.bg(if destructive {
                         colors.error_bg
+                    } else if checked {
+                        colors.selected
                     } else {
-                        colors.hover
+                        colors.button_hover
                     })
                 })
                 .on_hover(cx.listener(move |this, hovered, window, cx| {
@@ -276,7 +277,14 @@ impl SelectState<Vec<SharedString>> {
                     d.child(Icon::new(IconName::Check).size(px(16.)))
                 }))
                 .when(keyboard_focused, |d| {
-                    d.child(focus_outline(8., colors.text))
+                    d.child(focus_outline(
+                        8.,
+                        if checked {
+                            colors.selected_text()
+                        } else {
+                            colors.text
+                        },
+                    ))
                 });
             // One direct child per option keeps keyboard scrolling indexed
             // correctly even when an action has a separator above it.
@@ -402,18 +410,19 @@ impl Render for SelectState<Vec<SharedString>> {
                 .rounded(px(CONTROL_RADIUS))
                 .bg(colors.element)
                 .border_2()
-                .border_color(if self.open {
-                    colors.accent
-                } else {
-                    colors.border
-                })
+                .border_color(colors.border)
                 .text_size(px(16.))
                 .text_color(colors.text)
                 .refine_style(&self.options.style)
-                .when(self.open, |d| d.border_color(colors.accent))
+                .when(self.open, |d| {
+                    d.bg(colors.selected).text_color(colors.selected_text())
+                })
                 .when(disabled, |d| d.opacity(0.5))
                 .when(!disabled, |d| {
-                    d.hover(|d| d.bg(colors.hover)).on_click(
+                    d.when(!self.open, |d| {
+                        d.hover(|d| d.bg(colors.button_hover).text_color(colors.hover_text()))
+                    })
+                    .on_click(
                         cx.listener(|this, _, window, cx| this.set_open(!this.open, window, cx)),
                     )
                 })

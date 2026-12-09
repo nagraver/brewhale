@@ -60,7 +60,11 @@ pub struct Palette {
 impl Global for Palette {}
 
 impl Palette {
-    fn hover_text(self) -> Hsla {
+    pub fn selected_text(self) -> Hsla {
+        contrast_text(self.element.blend(self.selected))
+    }
+
+    pub fn hover_text(self) -> Hsla {
         contrast_text(self.element.blend(self.button_hover))
     }
 
@@ -72,15 +76,14 @@ impl Palette {
             elevated: rgb(0x303743).into(),
             element: rgb(0x2b313c).into(),
             hover: rgb(0x292f37).into(),
-            // Slightly darkened from the light body of assets/app-icon.png in sRGB.
-            button_hover: rgba(0xb0e2d614).into(),
-            selected: rgb(0xb0e2d6).into(),
+            button_hover: rgb(0x343940).into(),
+            selected: rgb(0x3f444c).into(),
             border: rgb(0x3a4351).into(),
             border_variant: rgb(0x2c333e).into(),
             text: rgb(0xd9dfe8).into(),
             muted: rgb(0xa1aab8).into(),
             disabled: rgb(0x737d8c).into(),
-            accent: rgb(0xb0e2d6).into(),
+            accent: rgb(0xaeb4be).into(),
             accent_text: rgb(0x101820).into(),
             success: rgb(0x79d7c5).into(),
             success_bg: rgb(0x304e49).into(),
@@ -99,14 +102,14 @@ impl Palette {
             elevated: rgb(0xffffff).into(),
             element: rgb(0xedf0f4).into(),
             hover: rgb(0xe7ecef).into(),
-            button_hover: rgba(0x236b6014).into(),
-            selected: rgb(0xb0e2d6).into(),
+            button_hover: rgb(0xe4e7eb).into(),
+            selected: rgb(0xd9dde2).into(),
             border: rgb(0xc2cad5).into(),
             border_variant: rgb(0xdbe1e9).into(),
             text: rgb(0x242b36).into(),
             muted: rgb(0x596574).into(),
             disabled: rgb(0x8a949f).into(),
-            accent: rgb(0x236b60).into(),
+            accent: rgb(0x626a76).into(),
             accent_text: rgb(0xffffff).into(),
             success: rgb(0x167466).into(),
             success_bg: rgb(0xd3eae4).into(),
@@ -128,7 +131,7 @@ pub fn palette(cx: &App) -> Palette {
 pub fn quiet_button(button: Button, cx: &App) -> Button {
     let p = palette(cx);
     focus_button(button, p.text)
-        // Reserve the outline in every state so selection never shifts content.
+        // Keep the same inset in every state so content never shifts.
         .border_2()
         .border_color(p.accent.opacity(0.))
         .custom(
@@ -140,13 +143,12 @@ pub fn quiet_button(button: Button, cx: &App) -> Button {
         )
 }
 
-/// A separate inner keyboard-focus contour, independent of the selected border.
+/// A thin keyboard-focus contour, independent of the selected fill.
 pub fn focus_button(button: Button, foreground: Hsla) -> Button {
     button.focus_ring(false).focus_visible(move |style| {
-        // The outer 2px are covered by a selected border; the inner 2px stay visible.
         style.shadow(vec![
             BoxShadow::new(px(0.), px(0.), foreground.opacity(0.7))
-                .spread_radius(px(4.))
+                .spread_radius(px(2.))
                 .inset(),
         ])
     })
@@ -168,10 +170,9 @@ impl ButtonStateExt for Button {
     fn selected_style(self, selected: bool, cx: &App) -> Self {
         let p = palette(cx);
         self.selected(selected).when(selected, |button| {
-            button
-                .bg(p.accent.opacity(0.))
-                .border_color(p.accent)
-                .text_color(p.text)
+            focus_button(button, p.selected_text())
+                .bg(p.selected)
+                .text_color(p.selected_text())
         })
     }
 
@@ -182,9 +183,7 @@ impl ButtonStateExt for Button {
         self.disabled(disabled).when(disabled, |button| {
             button
                 .text_color(palette(cx).disabled)
-                .when(selected, |button| {
-                    button.border_color(palette(cx).disabled.opacity(0.4))
-                })
+                .when(selected, |button| button.bg(palette(cx).element))
                 .focus_visible(|style| style.shadow_none())
         })
     }
@@ -653,9 +652,9 @@ fn apply_component_theme(theme: &mut Theme, p: Palette) {
     set!(p.button_hover; button_hover, button_secondary_hover, secondary_hover);
     set!(p.hover; list_hover, table_hover);
     set!(p.accent.opacity(0.14); button_active, button_secondary_active, secondary_active);
-    set!(p.accent.opacity(0.); accent,
+    set!(p.selected; accent,
         list_active, table_active, sidebar_accent, sidebar_primary, drop_target);
-    set!(p.selected.opacity(0.28); selection);
+    set!(p.accent.opacity(0.28); selection);
     set!(p.border; border, input, window_border);
     set!(p.muted.opacity(0.55); scrollbar_thumb);
     set!(p.border_variant; sidebar_border, title_bar_border, status_bar_border, table_row_border, chart_grid);
@@ -665,7 +664,7 @@ fn apply_component_theme(theme: &mut Theme, p: Palette) {
         table_foot_foreground, switch_thumb);
     set!(p.muted; muted_foreground, tab_foreground, description_list_label_foreground, scrollbar_thumb_hover);
     set!(p.panel; description_list_label);
-    set!(p.text; accent_foreground, sidebar_accent_foreground, sidebar_primary_foreground);
+    set!(p.selected_text(); accent_foreground, sidebar_accent_foreground, sidebar_primary_foreground);
     set!(p.accent; primary, button_primary, info, button_info, caret, ring, link, link_hover,
         link_active, drag_border, list_active_border, table_active_border, list_highlight_foreground,
         progress_bar, slider_bar, slider_thumb);
