@@ -387,7 +387,7 @@ impl Render for SelectState<Vec<SharedString>> {
             Button::new("action-menu-trigger")
                 .map(|button| {
                     if let Some(label) = &self.options.action_label {
-                        button.label(label.clone()).icon(IconName::ChevronDown)
+                        button.label(label.clone())
                     } else {
                         button.icon(IconName::Ellipsis).w(px(40.))
                     }

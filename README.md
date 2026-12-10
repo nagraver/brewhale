@@ -260,7 +260,7 @@ open "$(brew --prefix local/brewhale/brewhale)/Brewhale.app"
 
 ## Ручной выпуск релиза и обновление формулы
 
-Ниже пример для `0.7.11`; каждый следующий релиз получает новый номер.
+Ниже пример для `0.7.12`; каждый следующий релиз получает новый номер.
 Уже опубликованные архивы и теги не заменяйте. Все команды выполняются вручную
 из корня репозитория. Сначала публикуется архив, затем формула: пока архив не доступен,
 пользователи Homebrew продолжают получать предыдущий рабочий релиз.
@@ -270,7 +270,7 @@ open "$(brew --prefix local/brewhale/brewhale)/Brewhale.app"
    обычной проверкой Cargo, затем соберите архив:
 
    ```sh
-   release_version=0.7.11
+   release_version=0.7.12
    release_tag="v$release_version"
    release_archive="brewhale-$release_version-macos-arm64.tar.gz"
    MACOSX_DEPLOYMENT_TARGET=13.0 cargo check --offline --features gui
@@ -330,9 +330,9 @@ open "$(brew --prefix local/brewhale/brewhale)/Brewhale.app"
    сборкой. См. [публикацию черновика](https://cli.github.com/manual/gh_release_edit).
 
 5. Теперь обновите три поля в `Formula/brewhale.rb`: `version`, `url` и `sha256`.
-   Для примера выше версия — `0.7.11`, ссылка —
-   `https://github.com/nagraver/brewhale/releases/download/v0.7.11/brewhale-0.7.11-macos-arm64.tar.gz`,
-   сумма — первые 64 символа из `dist/brewhale-0.7.11-macos-arm64.tar.gz.sha256`.
+   Для примера выше версия — `0.7.12`, ссылка —
+   `https://github.com/nagraver/brewhale/releases/download/v0.7.12/brewhale-0.7.12-macos-arm64.tar.gz`,
+   сумма — первые 64 символа из `dist/brewhale-0.7.12-macos-arm64.tar.gz.sha256`.
    Отправьте формулу отдельным коммитом:
 
    ```sh
