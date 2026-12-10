@@ -1,6 +1,6 @@
 [package]
 name = "brewhale"
-version = "0.7.8"
+version = "0.7.9"
 edition = "2024"
 rust-version = "1.100"
 description = "Native macOS VPN control plane for Xray"

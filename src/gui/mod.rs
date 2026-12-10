@@ -14,7 +14,7 @@ use editor::{Editor, EditorEvent, EditorKind};
 use gpui_kit::assets::IconName as UiIcon;
 use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::{
-    button::{Button, ButtonVariants},
+    button::{Button, ButtonCustomVariant, ButtonVariants},
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
     scroll::ScrollableElement,
@@ -100,6 +100,7 @@ struct Brewhale {
     status_error: Option<String>,
     error: Option<String>,
     busy: Option<String>,
+    pending_selection: Option<String>,
     search: Entity<InputState>,
     collapsed: HashSet<String>,
     routing_action: Option<String>,
@@ -244,6 +245,7 @@ impl Brewhale {
             status_error: None,
             error: display_error,
             busy: None,
+            pending_selection: None,
             search,
             collapsed: HashSet::new(),
             routing_action: None,
@@ -359,6 +361,7 @@ impl Brewhale {
                 Reply::Snapshot(generation, result) => {
                     self.refreshing = false;
                     if generation == self.generation {
+                        self.pending_selection = None;
                         match result {
                             Ok(value) => {
                                 self.snapshot = Some(*value);
@@ -396,6 +399,7 @@ impl Brewhale {
                             self.refresh();
                         }
                         Err(error) => {
+                            self.pending_selection = None;
                             self.sync_default_route_select(window, cx);
                             if close_editor && let Some(editor) = &self.editor {
                                 editor.update(cx, |editor, cx| {
@@ -638,17 +642,22 @@ impl Brewhale {
                 cx.listener(move |this, _, _, cx| this.work("Updating…", work.clone(), false, cx)),
             )
     }
-    fn select_button(&self, id: String, selected: bool, cx: &mut Context<Self>) -> Button {
-        control(SharedString::from(format!("select-{id}")), cx)
-            .label(if selected { "Selected" } else { "Select" })
-            .w(px(112.))
-            .selected_style(selected, cx)
-            .disabled_style(self.busy.is_some(), cx)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if !selected {
-                    this.command("Selecting server…", vec!["use".into(), id.clone()], cx);
-                }
-            }))
+    fn select_server(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.busy.is_some() || self.pending_selection.is_some() {
+            return;
+        }
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        if snapshot.selected == id
+            || (id != "auto" && !snapshot.nodes.iter().any(|node| node.id == id))
+        {
+            return;
+        }
+        self.pending_selection = Some(id.to_owned());
+        // `use` saves the choice. Only the running service decides whether a
+        // live connection needs updating; selecting while offline stays offline.
+        self.command("Selecting server…", vec!["use".into(), id.into()], cx);
     }
     fn subscription_menu(&self, key: String, name: String, cx: &mut Context<Self>) -> AnyElement {
         let view = cx.entity().downgrade();
@@ -714,6 +723,8 @@ impl Brewhale {
         let can_disconnect = s.tun.can_disconnect();
         let stopping = s.tun.connection_state.as_deref() == Some("stopping");
         let colors = palette(cx);
+        let choice = self.pending_selection.as_deref().unwrap_or(&s.selected);
+        let selection_disabled = self.busy.is_some() || self.pending_selection.is_some();
         let status = column().flex_shrink_0().gap_3().pb_4().border_b_1().border_color(colors.border_variant)
             .child(row().flex_wrap().gap(px(16.))
                 .child(column().flex_1().min_w(px(220.)).gap_1()
@@ -721,11 +732,13 @@ impl Brewhale {
                         .child(if self.status_error.is_some() { "Status unavailable" } else { s.tun.title() }))
                     .child(div().text_size(px(16.)).text_color(colors.muted).overflow_hidden().text_ellipsis().child(s.server_name.clone())))
                 .child(row().flex_shrink_0().gap(px(12.))
-                    .child(self.select_button("auto".into(), s.selected == "auto", cx)
-                        .label(if s.selected == "auto" { "Auto selected" } else { "Auto select" })
+                    .child(control("select-auto", cx)
+                        .label(if self.pending_selection.as_deref() == Some("auto") { "Selecting…" } else if choice == "auto" { "Auto selected" } else { "Auto select" })
+                        .selected_style(choice == "auto", cx)
                         .w(px(136.))
-                        .tooltip("Connects to an available server and checks latency in the background.")
-                        .disabled_style(self.busy.is_some() || s.nodes.is_empty(), cx))
+                        .tooltip("Selects automatic mode. When connected, checks latency in the background.")
+                        .disabled_style(selection_disabled || s.nodes.is_empty(), cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.select_server("auto", cx))))
                     .child(self.button("connect", if can_disconnect { "Disconnect" } else { "Connect" },
                         Work::Tunnel(if can_disconnect { "down" } else { "up" }.into()), cx)
                         .w(px(160.)).h(px(48.))
@@ -883,6 +896,22 @@ impl Brewhale {
             if expanded {
                 for node in matching {
                     let id = node.id.clone();
+                    let selected = choice == id;
+                    let selecting = self.pending_selection.as_deref() == Some(id.as_str());
+                    let status = if selecting {
+                        "Selecting…"
+                    } else if selected {
+                        "Selected"
+                    } else {
+                        ""
+                    };
+                    let secondary = if selection_disabled {
+                        colors.disabled
+                    } else if selected {
+                        colors.selected_text()
+                    } else {
+                        colors.muted
+                    };
                     let ping_id = id.clone();
                     let ping_key = key.clone();
                     let latency = self.latency.get(&id).cloned().unwrap_or_else(|| {
@@ -893,50 +922,120 @@ impl Brewhale {
                         }
                     });
                     group = group.child(
-                        row()
-                            .h(px(56.))
+                        div()
+                            .relative()
+                            .h(px(64.))
                             .flex_shrink_0()
-                            .px(px(20.))
-                            .gap_3()
-                            .hover(|d| d.bg(palette(cx).hover))
                             .border_t_1()
                             .border_color(border(cx))
-                            .child(self.select_button(id.clone(), s.selected == id, cx))
                             .child(
-                                div()
-                                    .flex_1()
+                                control(SharedString::from(format!("server-{key}-{id}")), cx)
+                                    .accessibility_label(format!(
+                                        "{}, {}{}",
+                                        node.name,
+                                        node.protocol,
+                                        if selected {
+                                            ", selected"
+                                        } else {
+                                            ", select server"
+                                        }
+                                    ))
+                                    .w_full()
+                                    .h_full()
                                     .min_w_0()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(node.name.clone()),
+                                    .rounded(px(0.))
+                                    .pl(px(20.))
+                                    .pr(px(104.))
+                                    .custom(
+                                        ButtonCustomVariant::new(cx)
+                                            .foreground(colors.text)
+                                            .hover(colors.hover)
+                                            .hover_foreground(colors.text)
+                                            .active(colors.hover),
+                                    )
+                                    .selected_style(selected, cx)
+                                    .disabled_style(selection_disabled, cx)
+                                    .child(
+                                        row()
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .child(node.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(88.))
+                                                    .flex_shrink_0()
+                                                    .text_size(px(13.))
+                                                    .text_color(secondary)
+                                                    .child(status),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(140.))
+                                                    .flex_shrink_0()
+                                                    .text_color(secondary)
+                                                    .child(node.protocol.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(80.))
+                                                    .flex_shrink_0()
+                                                    .text_size(px(14.))
+                                                    .text_right()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .text_color(secondary)
+                                                    .child(latency),
+                                            ),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_server(&id, cx)
+                                    })),
                             )
                             .child(
-                                div()
-                                    .w(px(140.))
-                                    .flex_shrink_0()
-                                    .text_color(muted(cx))
-                                    .child(node.protocol.clone()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(80.))
-                                    .flex_shrink_0()
-                                    .text_size(px(14.))
-                                    .text_right()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .text_color(muted(cx))
-                                    .child(latency),
-                            )
-                            .child(
-                                control(SharedString::from(format!("ping-{key}-{id}")), cx)
+                                // A sibling, never a button inside the selection
+                                // button: even a disabled Ping cannot select a row.
+                                control(SharedString::from(format!("ping-{key}-{}", node.id)), cx)
+                                    .absolute()
+                                    .right(px(20.))
+                                    .top(px(11.))
                                     .label("Ping")
+                                    .accessibility_label(format!("Ping {}", node.name))
                                     .w(px(72.))
+                                    .custom(
+                                        ButtonCustomVariant::new(cx)
+                                            .foreground(if selected {
+                                                colors.selected_text()
+                                            } else {
+                                                colors.text
+                                            })
+                                            .hover_foreground(colors.hover_text())
+                                            .hover(colors.button_hover)
+                                            .active(colors.hover),
+                                    )
+                                    .map(|button| {
+                                        theme::focus_button(
+                                            button,
+                                            if selected {
+                                                colors.selected_text()
+                                            } else {
+                                                colors.text
+                                            },
+                                        )
+                                    })
                                     .disabled_style(
                                         self.busy.is_some() || self.ping_cancel.is_some(),
                                         cx,
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
                                         this.ping(Some(ping_key.clone()), Some(ping_id.clone()), cx)
                                     })),
                             ),
