@@ -37,6 +37,13 @@ use theme::{
     palette,
 };
 
+const SERVER_PADDING: f32 = 20.;
+const SERVER_GAP: f32 = 12.;
+const PROTOCOL_WIDTH: f32 = 100.;
+const TRANSPORT_WIDTH: f32 = 104.;
+const SECURITY_WIDTH: f32 = 156.;
+const PING_WIDTH: f32 = 92.;
+
 gpui_kit::actions!(
     brewhale_ui,
     [
@@ -104,7 +111,7 @@ struct Brewhale {
     search: Entity<InputState>,
     collapsed: HashSet<String>,
     routing_action: Option<String>,
-    latency: HashMap<String, String>,
+    latency: HashMap<String, LatencyResult>,
     pending_ping: HashSet<String>,
     ping_cancel: Option<Arc<AtomicBool>>,
     ping_generation: u64,
@@ -445,12 +452,7 @@ impl Brewhale {
                 }
                 Reply::Ping(generation, result) if generation == self.ping_generation => {
                     self.pending_ping.remove(&result.id);
-                    self.latency.insert(
-                        result.id,
-                        result
-                            .error
-                            .unwrap_or_else(|| format!("{} ms", result.milliseconds)),
-                    );
+                    self.latency.insert(result.id.clone(), result);
                 }
                 Reply::PingDone(generation, result) if generation == self.ping_generation => {
                     self.ping_cancel = None;
@@ -667,6 +669,7 @@ impl Brewhale {
             SharedString::from(format!("subscription-menu-{key}")),
             "Manage subscription",
         )
+        .trigger_label("Manage")
         .disabled(self.busy.is_some())
         .item(
             ActionItem::new("Subscription details").on_click(move |_, cx| {
@@ -776,9 +779,9 @@ impl Brewhale {
             let collapse_key = key.clone();
             let ping_key = key.clone();
             let header = row()
-                .px(px(20.))
+                .px(px(SERVER_PADDING))
                 .py_2()
-                .gap_2()
+                .gap(px(SERVER_GAP))
                 .bg(palette(cx).panel)
                 .child(
                     control(SharedString::from(format!("collapse-{key}")), cx)
@@ -824,19 +827,7 @@ impl Brewhale {
                             },
                         ),
                 )
-                .child(
-                    control(SharedString::from(format!("ping-sub-{key}")), cx)
-                        .label("Ping")
-                        .disabled_style(
-                            self.busy.is_some()
-                                || self.ping_cancel.is_some()
-                                || sub.nodes.is_empty(),
-                            cx,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.ping(Some(ping_key.clone()), None, cx)
-                        })),
-                )
+                .child(self.subscription_menu(key.clone(), sub.name.clone(), cx))
                 .child(self.button(
                     SharedString::from(format!("update-sub-{key}")),
                     "Update",
@@ -846,7 +837,22 @@ impl Brewhale {
                     ),
                     cx,
                 ))
-                .child(self.subscription_menu(key.clone(), sub.name.clone(), cx));
+                .child(
+                    control(SharedString::from(format!("ping-sub-{key}")), cx)
+                        .label("Ping")
+                        .accessibility_label(format!("Ping subscription {}", sub.name))
+                        .tooltip("Check latency for every server in this subscription")
+                        .w(px(PING_WIDTH))
+                        .disabled_style(
+                            self.busy.is_some()
+                                || self.ping_cancel.is_some()
+                                || sub.nodes.is_empty(),
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.ping(Some(ping_key.clone()), None, cx)
+                        })),
+                );
             let mut group = card(cx)
                 .id(SharedString::from(format!("subscription-{key}")))
                 .flex_shrink_0()
@@ -894,17 +900,24 @@ impl Brewhale {
                 group = group.child(information);
             }
             if expanded {
+                group = group.child(
+                    row()
+                        .px(px(SERVER_PADDING))
+                        .py_2()
+                        .gap(px(SERVER_GAP))
+                        .border_t_1()
+                        .border_color(border(cx))
+                        .text_size(px(13.))
+                        .text_color(colors.muted)
+                        .child(div().flex_1().min_w_0().child("Server"))
+                        .child(server_field("Protocol", PROTOCOL_WIDTH))
+                        .child(server_field("Transport", TRANSPORT_WIDTH))
+                        .child(server_field("Security", SECURITY_WIDTH))
+                        .child(server_field("Latency", PING_WIDTH).text_center()),
+                );
                 for node in matching {
                     let id = node.id.clone();
                     let selected = choice == id;
-                    let selecting = self.pending_selection.as_deref() == Some(id.as_str());
-                    let status = if selecting {
-                        "Selecting…"
-                    } else if selected {
-                        "Selected"
-                    } else {
-                        ""
-                    };
                     let secondary = if selection_disabled {
                         colors.disabled
                     } else if selected {
@@ -914,13 +927,39 @@ impl Brewhale {
                     };
                     let ping_id = id.clone();
                     let ping_key = key.clone();
-                    let latency = self.latency.get(&id).cloned().unwrap_or_else(|| {
-                        if self.pending_ping.contains(&id) {
-                            "…".into()
-                        } else {
-                            "—".into()
+                    let protocol = match node.protocol.as_str() {
+                        "shadowsocks" => "Shadowsocks".into(),
+                        "" => "Unknown".into(),
+                        other => other.to_ascii_uppercase(),
+                    };
+                    let transport = if node.transport.is_empty() {
+                        "Unknown"
+                    } else {
+                        &node.transport
+                    };
+                    let security = if node.security.is_empty() {
+                        "Unknown"
+                    } else {
+                        &node.security
+                    };
+                    let description =
+                        format!("{} · {protocol} · {transport} · {security}", node.name);
+                    let (ping_label, ping_tooltip) = match self.latency.get(&id) {
+                        Some(result) => match &result.error {
+                            Some(error) => (
+                                "Failed".into(),
+                                format!("{error}\nClick to check latency again"),
+                            ),
+                            None => (
+                                format!("{} ms", result.milliseconds),
+                                "Click to check latency again".into(),
+                            ),
+                        },
+                        None if self.pending_ping.contains(&id) => {
+                            ("Testing…".into(), "Checking server latency".into())
                         }
-                    });
+                        None => ("Ping".into(), "Check server latency".into()),
+                    };
                     group = group.child(
                         div()
                             .relative()
@@ -931,21 +970,22 @@ impl Brewhale {
                             .child(
                                 control(SharedString::from(format!("server-{key}-{id}")), cx)
                                     .accessibility_label(format!(
-                                        "{}, {}{}",
-                                        node.name,
-                                        node.protocol,
+                                        "{}{}",
+                                        description,
                                         if selected {
                                             ", selected"
                                         } else {
                                             ", select server"
                                         }
                                     ))
+                                    .tooltip(description)
                                     .w_full()
                                     .h_full()
                                     .min_w_0()
                                     .rounded(px(0.))
-                                    .pl(px(20.))
-                                    .pr(px(104.))
+                                    .border_0()
+                                    .pl(px(SERVER_PADDING))
+                                    .pr(px(SERVER_PADDING + PING_WIDTH + SERVER_GAP))
                                     .custom(
                                         ButtonCustomVariant::new(cx)
                                             .foreground(colors.text)
@@ -959,7 +999,7 @@ impl Brewhale {
                                         row()
                                             .w_full()
                                             .min_w_0()
-                                            .gap_3()
+                                            .gap(px(SERVER_GAP))
                                             .child(
                                                 div()
                                                     .flex_1()
@@ -969,30 +1009,19 @@ impl Brewhale {
                                                     .child(node.name.clone()),
                                             )
                                             .child(
-                                                div()
-                                                    .w(px(88.))
-                                                    .flex_shrink_0()
-                                                    .text_size(px(13.))
-                                                    .text_color(secondary)
-                                                    .child(status),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(140.))
-                                                    .flex_shrink_0()
-                                                    .text_color(secondary)
-                                                    .child(node.protocol.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(80.))
-                                                    .flex_shrink_0()
+                                                server_field(protocol, PROTOCOL_WIDTH)
                                                     .text_size(px(14.))
-                                                    .text_right()
-                                                    .overflow_hidden()
-                                                    .text_ellipsis()
-                                                    .text_color(secondary)
-                                                    .child(latency),
+                                                    .text_color(secondary),
+                                            )
+                                            .child(
+                                                server_field(transport.to_owned(), TRANSPORT_WIDTH)
+                                                    .text_size(px(14.))
+                                                    .text_color(secondary),
+                                            )
+                                            .child(
+                                                server_field(security.to_owned(), SECURITY_WIDTH)
+                                                    .text_size(px(14.))
+                                                    .text_color(secondary),
                                             ),
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1004,11 +1033,15 @@ impl Brewhale {
                                 // button: even a disabled Ping cannot select a row.
                                 control(SharedString::from(format!("ping-{key}-{}", node.id)), cx)
                                     .absolute()
-                                    .right(px(20.))
+                                    .right(px(SERVER_PADDING))
                                     .top(px(11.))
-                                    .label("Ping")
-                                    .accessibility_label(format!("Ping {}", node.name))
-                                    .w(px(72.))
+                                    .label(ping_label.clone())
+                                    .accessibility_label(format!(
+                                        "Ping {}: {ping_label}",
+                                        node.name
+                                    ))
+                                    .tooltip(ping_tooltip)
+                                    .w(px(PING_WIDTH))
                                     .custom(
                                         ButtonCustomVariant::new(cx)
                                             .foreground(if selected {
@@ -1438,6 +1471,14 @@ fn control(id: impl Into<ElementId>, cx: &App) -> Button {
         .text_size(px(16.))
         .rounded(px(CONTROL_RADIUS))
         .map(|b| theme::quiet_button(b, cx))
+}
+fn server_field(value: impl Into<SharedString>, width: f32) -> Div {
+    div()
+        .w(px(width))
+        .flex_shrink_0()
+        .overflow_hidden()
+        .text_ellipsis()
+        .child(value.into())
 }
 fn updated_label(timestamp: f64) -> String {
     let now = std::time::SystemTime::now()

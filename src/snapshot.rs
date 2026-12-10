@@ -45,6 +45,51 @@ fn display_subscription_metadata(metadata: &SubscriptionMetadata) -> Subscriptio
     metadata
 }
 
+/// Only fixed, nonsecret labels enter the UI; never forward stream settings.
+fn connection_labels(outbound: &Value) -> (&'static str, &'static str) {
+    match outbound["type"].as_str() {
+        Some("shadowsocks") => {
+            let cipher = match outbound["method"].as_str() {
+                Some("aes-128-gcm") => "AES-128-GCM",
+                Some("aes-256-gcm") => "AES-256-GCM",
+                Some("chacha20-ietf-poly1305") => "ChaCha20-Poly1305",
+                Some("xchacha20-ietf-poly1305") => "XChaCha20-Poly1305",
+                Some("2022-blake3-aes-128-gcm") => "2022 AES-128-GCM",
+                Some("2022-blake3-aes-256-gcm") => "2022 AES-256-GCM",
+                Some("2022-blake3-chacha20-poly1305") => "2022 ChaCha20-Poly1305",
+                _ => "Unknown",
+            };
+            return ("TCP/UDP", cipher);
+        }
+        Some("vless" | "trojan") => {}
+        _ => return ("Unknown", "Unknown"),
+    }
+    let transport = match outbound.get("transport") {
+        None => "TCP",
+        Some(value) => match value["type"].as_str() {
+            Some("ws") => "WebSocket",
+            Some("grpc") => "gRPC",
+            Some("httpupgrade") => "HTTP Upgrade",
+            _ => "Unknown",
+        },
+    };
+    let security = match outbound.get("tls") {
+        None => "None",
+        Some(tls) if tls["enabled"] == true => match tls.get("reality") {
+            Some(reality) if reality["enabled"] == true => "REALITY",
+            None => "TLS",
+            _ => "Unknown",
+        },
+        _ => "Unknown",
+    };
+    let security = match (security, outbound["flow"].as_str()) {
+        ("REALITY", Some("xtls-rprx-vision")) => "REALITY · Vision",
+        ("TLS", Some("xtls-rprx-vision")) => "TLS · Vision",
+        _ => security,
+    };
+    (transport, security)
+}
+
 pub fn from_state(home: &Path, state: &State, mut tun: Value) -> Value {
     let mut seen = HashSet::new();
     let mut nodes = Vec::new();
@@ -54,7 +99,8 @@ pub fn from_state(home: &Path, state: &State, mut tun: Value) -> Value {
         let mut local = HashSet::new();
         let mut sub_nodes = Vec::new();
         for node in &sub.nodes {
-            let public = json!({"id":node.id,"name":crate::profiles::clean(&node.name),"subscription":crate::profiles::clean(name),"protocol":node.outbound.get("type").and_then(Value::as_str).unwrap_or("")});
+            let (transport, security) = connection_labels(&node.outbound);
+            let public = json!({"id":node.id,"name":crate::profiles::clean(&node.name),"subscription":crate::profiles::clean(name),"protocol":node.outbound.get("type").and_then(Value::as_str).unwrap_or(""),"transport":transport,"security":security});
             if local.insert(&node.id) {
                 sub_nodes.push(public.clone());
             }

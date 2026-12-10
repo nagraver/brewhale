@@ -45,6 +45,7 @@ pub enum SelectEvent<D: SelectItems> {
 struct Options {
     style: StyleRefinement,
     label: SharedString,
+    action_label: Option<SharedString>,
     prefix: SharedString,
     disabled: bool,
 }
@@ -384,12 +385,18 @@ impl Render for SelectState<Vec<SharedString>> {
         let entity = cx.entity();
         let trigger = if is_action {
             Button::new("action-menu-trigger")
-                .icon(IconName::Ellipsis)
+                .map(|button| {
+                    if let Some(label) = &self.options.action_label {
+                        button.label(label.clone()).icon(IconName::ChevronDown)
+                    } else {
+                        button.icon(IconName::Ellipsis).w(px(40.))
+                    }
+                })
                 .accessibility_label(self.options.label.clone())
                 .tooltip(self.options.label.clone())
                 .large()
-                .w(px(40.))
                 .h(px(40.))
+                .text_size(px(16.))
                 .rounded(px(CONTROL_RADIUS))
                 .map(|b| theme::quiet_button(b, cx))
                 .selected_style(self.open, cx)
@@ -565,6 +572,7 @@ impl ActionItem {
 pub struct ActionMenu {
     id: ElementId,
     label: SharedString,
+    trigger_label: Option<SharedString>,
     items: Vec<ActionItem>,
     separator_next: bool,
     disabled: bool,
@@ -574,6 +582,7 @@ impl ActionMenu {
         Self {
             id: id.into(),
             label: label.into(),
+            trigger_label: None,
             items: vec![],
             separator_next: false,
             disabled: false,
@@ -581,6 +590,10 @@ impl ActionMenu {
     }
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+    pub fn trigger_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.trigger_label = Some(label.into());
         self
     }
     pub fn item(mut self, mut item: ActionItem) -> Self {
@@ -603,6 +616,7 @@ impl RenderOnce for ActionMenu {
             this.items = self.items.iter().map(|item| item.label.clone()).collect();
             this.actions = Some(self.items);
             this.options.label = self.label;
+            this.options.action_label = self.trigger_label;
             this.options.disabled = self.disabled;
         });
         state

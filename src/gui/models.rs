@@ -8,6 +8,10 @@ pub struct Server {
     pub id: String,
     pub name: String,
     pub protocol: String,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub security: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
