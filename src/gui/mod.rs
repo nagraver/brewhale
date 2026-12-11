@@ -746,7 +746,18 @@ impl Brewhale {
                         Work::Tunnel(if can_disconnect { "down" } else { "up" }.into()), cx)
                         .w(px(160.)).h(px(48.))
                         .when(!can_disconnect, |b| theme::primary_button(b, cx))
-                        .disabled_style(self.busy.is_some() || stopping || (!can_disconnect && (s.nodes.is_empty() || self.status_error.is_some())), cx))))
+                        .disabled_style(self.busy.is_some() || stopping || (!can_disconnect && (s.nodes.is_empty() || self.status_error.is_some() || s.tun.helper_update_required)), cx))))
+            .when(s.tun.helper_update_required, |d| {
+                d.child(row().gap_3()
+                    .child(div().flex_1().text_size(px(14.)).text_color(colors.warning)
+                        .child(if can_disconnect {
+                            "Disconnect, then update the system helper to apply the DNS recovery fix."
+                        } else {
+                            "Update the system helper before connecting to apply the DNS recovery fix."
+                        }))
+                    .child(self.button("update-dns-helper", "Update helper", Work::Tunnel("install".into()), cx)
+                        .disabled_style(self.busy.is_some() || can_disconnect, cx)))
+            })
             .when_some(s.tun.error.clone().filter(|s| !s.is_empty()), |d, error| {
                 d.child(div().text_size(px(14.)).text_color(colors.warning).child(error))
             })

@@ -21,6 +21,10 @@ use std::time::{Duration, Instant};
 const SERVICE_ROOT: &str = "/Library/Application Support/brewhale";
 // Existing controllers must remain reachable until an orderly helper upgrade.
 const LEGACY_SERVICE_ROOT: &str = "/Library/Application Support/vctl";
+const DNS_RECOVERY_VERSION: u64 = 1;
+const DNS_RECOVERY_PENDING: &str =
+    "System DNS recovery is pending; Brewhale will retry automatically";
+const RECOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ServiceLayout {
@@ -368,10 +372,35 @@ fn frame(stream: &mut UnixStream, maximum: usize) -> Result<Vec<u8>> {
         if remaining.is_zero() {
             bail!("Control response timed out")
         }
-        stream.set_read_timeout(Some(remaining))?;
-        // Each connection carries one request and one reply. Read chunks rather
-        // than issuing a read and setsockopt syscall for every JSON byte; leave
-        // space for the delimiter when the body is exactly at its limit.
+        // Darwin rejects setsockopt(SO_RCVTIMEO) once the peer has closed, even
+        // when its complete reply is still buffered. Poll for data/EOF against
+        // the absolute deadline without changing the socket after every read.
+        let mut descriptor = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let milliseconds = remaining
+            .as_millis()
+            .saturating_add(1)
+            .min(i32::MAX as u128) as i32;
+        // SAFETY: the live stream owns fd and descriptor is valid for one entry.
+        let ready = unsafe { libc::poll(&mut descriptor, 1, milliseconds) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            bail!("Could not wait for system helper response: {error}");
+        }
+        if ready == 0 {
+            continue;
+        }
+        if descriptor.revents & libc::POLLNVAL != 0 {
+            bail!("System helper connection is no longer valid");
+        }
+        // POLLHUP is also readable: consume any final buffered reply before EOF.
+        // Leave space for the delimiter when the body is exactly at its limit.
         let capacity = buffer
             .len()
             .min(maximum.saturating_sub(body.len()).saturating_add(1));
@@ -439,9 +468,37 @@ pub fn controller_call(profile: &Path, action: &str) -> Result<Value> {
         uid
     };
     if action != "status" {
-        exchange(&profile, owner, "status")?;
+        let status = exchange(&profile, owner, "status")?;
+        validate_start_status(action, &status)?;
     }
     exchange(&profile, owner, action)
+}
+
+fn validate_start_status(action: &str, status: &Value) -> Result<()> {
+    // Keep stop/recovery and removal available for older installed helpers.
+    // Only a new connection requires the DNS recovery fixes in the root process.
+    if matches!(action, "up" | "restart")
+        && status["dnsRecoveryVersion"].as_u64().unwrap_or(0) < DNS_RECOVERY_VERSION
+    {
+        bail!(
+            "System helper update required for DNS recovery. Disconnect VPN and use Settings > Install helper."
+        )
+    }
+    Ok(())
+}
+
+fn action_failure(action: &str, error: anyhow::Error) -> anyhow::Error {
+    let context = match action {
+        "up" => "VPN connect failed",
+        "down" => "VPN disconnect failed",
+        "restart" => "VPN reconnect failed",
+        "recover" => "DNS recovery failed",
+        "uninstall" => "System helper removal failed",
+        "install" => "System helper installation failed",
+        _ => "System helper status failed",
+    };
+    // Retain only the existing safe outer error, never a worker stderr or chain.
+    anyhow::anyhow!("{context}: {error}")
 }
 
 pub fn snapshot(profile: &Path) -> Result<Value> {
@@ -458,16 +515,24 @@ pub fn snapshot(profile: &Path) -> Result<Value> {
         return Ok(status.native(installed));
     }
     match exchange_at(layout, &profile, uid, "status") {
-        Ok(value) => value
-            .get("tun")
-            .cloned()
-            .context("System helper returned no connection state"),
+        Ok(value) => connection_snapshot(value),
         Err(error) => {
             let mut status = Status::new(ConnectionState::Failed);
             status.error = Some(error.to_string());
             Ok(status.native(installed))
         }
     }
+}
+
+fn connection_snapshot(value: Value) -> Result<Value> {
+    let update_required = validate_start_status("up", &value).is_err();
+    let mut status = value
+        .get("tun")
+        .filter(|status| status.is_object())
+        .cloned()
+        .context("System helper returned no connection state")?;
+    status["helper_update_required"] = json!(update_required);
+    Ok(status)
 }
 
 pub fn core_path(override_path: Option<&Path>) -> Result<PathBuf> {
@@ -1116,6 +1181,7 @@ impl Controller {
         let mut status = runtime::read_status(&self.runtime)
             .unwrap_or_else(|_| Status::new(ConnectionState::Stopping));
         status.connection_state = ConnectionState::Stopping;
+        status.error = None;
         status.save(&self.runtime)?;
         if let Some(mut process) = child.take() {
             process.stop_timeout(Duration::from_secs(60))?;
@@ -1176,7 +1242,7 @@ impl Controller {
         let ticket = self.admission.ticket();
         match action {
             "status" => Ok(
-                json!({"ready":true,"protocol":crate::PROTOCOL_VERSION,"version":crate::VERSION,"tun":self.status()}),
+                json!({"ready":true,"protocol":crate::PROTOCOL_VERSION,"version":crate::VERSION,"dnsRecoveryVersion":DNS_RECOVERY_VERSION,"tun":self.status()}),
             ),
             "up" => self.up(ticket),
             "down" => self.down(),
@@ -1203,37 +1269,60 @@ impl Controller {
             _ => bail!("Unsupported control action"),
         }
     }
-    fn reap(&self) {
+    fn maintain(&self, next_recovery: &mut Instant, recover: impl FnOnce(&Path) -> Result<()>) {
         let Ok(mut child) = self.child.try_lock() else {
             return;
         };
-        if !child
+        let exited = child
             .as_mut()
-            .is_some_and(|child| child.exited().unwrap_or(true))
-        {
+            .is_some_and(|child| child.exited().unwrap_or(true));
+        if exited {
+            // Reaping can wait for descendants/output readers. It belongs on the
+            // maintenance thread as well, never the control socket listener.
+            *child = None;
+            let mut status = runtime::read_status(&self.runtime)
+                .unwrap_or_else(|_| Status::new(ConnectionState::Failed));
+            if status.connection_state != ConnectionState::Stopped {
+                status.connection_state = ConnectionState::Failed;
+                status
+                    .error
+                    .get_or_insert_with(|| "VPN worker exited unexpectedly".into());
+                status.core_pid = None;
+                status.server = None;
+                let _ = status.save(&self.runtime);
+            }
+        }
+        if child.is_some() || (!exited && Instant::now() < *next_recovery) {
             return;
         }
-        *child = None;
         let mut status = runtime::read_status(&self.runtime)
             .unwrap_or_else(|_| Status::new(ConnectionState::Failed));
-        if !matches!(status.connection_state, ConnectionState::Stopped) {
-            status.connection_state = ConnectionState::Failed;
-            status.error = Some("VPN worker exited; recovering system DNS".into());
+        let recovery_only = status.error.as_deref() == Some(DNS_RECOVERY_PENDING);
+        let stopping = status.connection_state == ConnectionState::Stopping;
+        if runtime::recovery_needed(&self.runtime).unwrap_or(true) || stopping || recovery_only {
+            // Keep the child mutex until recovery and its status write finish:
+            // a new worker must not start between them. The real recovery also
+            // holds the runtime and system-wide leases before changing DNS.
+            let recovered = recover(&self.runtime);
+            if recovered.is_ok() && (stopping || recovery_only) {
+                status = Status::new(ConnectionState::Stopped);
+            } else if recovered.is_err() {
+                status.connection_state = ConnectionState::Failed;
+                status
+                    .error
+                    .get_or_insert_with(|| DNS_RECOVERY_PENDING.into());
+            }
             status.core_pid = None;
             status.server = None;
             let _ = status.save(&self.runtime);
-            let recovered = recover_stopped(&self.runtime);
-            status.error = Some(
-                if recovered.is_ok() {
-                    "VPN worker exited; system DNS was restored"
-                } else {
-                    "VPN worker exited; DNS recovery is incomplete"
-                }
-                .into(),
-            );
-            let _ = status.save(&self.runtime);
-        } else {
-            let _ = recover_stopped(&self.runtime);
+        }
+        *next_recovery = Instant::now() + RECOVERY_RETRY_INTERVAL;
+    }
+    fn maintain_until_shutdown(&self) {
+        let mut next_recovery = Instant::now();
+        while !self.admission.shutdown.load(Ordering::SeqCst) {
+            self.maintain(&mut next_recovery, recover_stopped);
+            thread::sleep(Duration::from_millis(250));
         }
     }
 }
@@ -1251,14 +1340,10 @@ pub fn serve_controller(profile: &Path, core: &Path, uid: u32) -> Result<()> {
     let _controller_lock = RuntimeLock::acquire(runtime.join("controller.lock"))?;
     // A surviving worker observes its parent change and exits. Never recover while it holds the runtime lock.
     let deadline = Instant::now() + Duration::from_secs(20);
-    let mut recovery_failed = false;
+    let recovery_pending;
     loop {
         if let Ok(_lock) = RuntimeLock::acquire(runtime.join("runtime.lock")) {
-            if runtime::recovery_needed(&runtime)? {
-                recovery_failed = exclusive_tun()
-                    .and_then(|system| runtime::recover(&runtime, &system))
-                    .is_err();
-            }
+            recovery_pending = runtime::recovery_needed(&runtime)?;
             break;
         }
         if Instant::now() >= deadline {
@@ -1267,12 +1352,9 @@ pub fn serve_controller(profile: &Path, core: &Path, uid: u32) -> Result<()> {
         thread::sleep(Duration::from_millis(100));
     }
     let mut status = Status::new(ConnectionState::Stopped);
-    if recovery_failed {
+    if recovery_pending {
         status.connection_state = ConnectionState::Failed;
-        status.error = Some(
-            "DNS recovery is pending; disconnect any other Brewhale profile and use Recover DNS"
-                .into(),
-        );
+        status.error = Some(DNS_RECOVERY_PENDING.into());
     }
     status.save(&runtime)?;
     let socket = controller_socket(&profile, uid);
@@ -1301,6 +1383,14 @@ pub fn serve_controller(profile: &Path, core: &Path, uid: u32) -> Result<()> {
     });
     let connections = Arc::new(AtomicUsize::new(0));
     let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+    // Exactly one background task reaps workers and retries retained journals.
+    // A disconnected or temporarily missing network service must not leave the
+    // listener unavailable or require another manual Recover DNS request.
+    let maintenance = {
+        let controller = Arc::clone(&controller);
+        thread::spawn(move || controller.maintain_until_shutdown())
+    };
+    let mut listener_error = None;
     while !shutdown.load(Ordering::Relaxed) {
         let mut index = 0;
         while index < workers.len() {
@@ -1310,7 +1400,6 @@ pub fn serve_controller(profile: &Path, core: &Path, uid: u32) -> Result<()> {
                 index += 1;
             }
         }
-        controller.reap();
         match listener.accept() {
             Ok((mut stream, _)) => {
                 if !peer_uid(&stream).is_ok_and(|peer| peer == uid || peer == 0)
@@ -1318,15 +1407,24 @@ pub fn serve_controller(profile: &Path, core: &Path, uid: u32) -> Result<()> {
                 {
                     continue;
                 }
-                stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-                stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                if stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(5))))
+                    .is_err()
+                {
+                    continue;
+                }
                 let controller = Arc::clone(&controller);
                 let connections = Arc::clone(&connections);
                 connections.fetch_add(1, Ordering::Relaxed);
                 workers.push(thread::spawn(move || {
                     let result = frame(&mut stream, 4096)
                         .and_then(|body| decode_request(&body))
-                        .and_then(|request| controller.action(&request.action));
+                        .and_then(|request| {
+                            controller
+                                .action(&request.action)
+                                .map_err(|error| action_failure(&request.action, error))
+                        });
                     let (result, error) = match result {
                         Ok(value) => (Some(value), None),
                         Err(error) => (None, Some(error.to_string())),
@@ -1345,13 +1443,18 @@ pub fn serve_controller(profile: &Path, core: &Path, uid: u32) -> Result<()> {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(50))
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                listener_error = Some(error);
+                break;
+            }
         }
     }
     // Close admission first, then join every accepted request. In particular a
     // down/uninstall thread must finish before any runtime directory is removed.
     controller.admission.close();
+    shutdown.store(true, Ordering::SeqCst);
     drop(listener);
+    let _ = maintenance.join();
     for worker in workers {
         let _ = worker.join();
     }
@@ -1366,5 +1469,5 @@ pub fn serve_controller(profile: &Path, core: &Path, uid: u32) -> Result<()> {
         // launchd must forget KeepAlive before process exit; the plist has already been removed.
         let _ = launchctl(&["bootout", &format!("system/{name}")], 10);
     }
-    Ok(())
+    listener_error.map_or(Ok(()), |error| Err(error.into()))
 }

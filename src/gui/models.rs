@@ -71,6 +71,8 @@ pub struct Connection {
     pub error: Option<String>,
     pub applied_selected: Option<String>,
     pub connection_state: Option<String>,
+    #[serde(default)]
+    pub helper_update_required: bool,
 }
 
 impl Connection {

@@ -33,6 +33,21 @@ pub trait JournalStore {
     fn clear(&mut self) -> Result<()>;
 }
 
+fn set_verified(system: &mut impl System, name: &str, values: &[String]) -> Result<()> {
+    system
+        .set(name, values)
+        .context("Could not change macOS DNS settings")?;
+    // networksetup can exit successfully after reporting an authorization or
+    // preferences error. Never relinquish the recovery journal on exit status alone.
+    let current = system
+        .get(name)
+        .context("Could not verify the macOS DNS change")?;
+    if current != values {
+        bail!("macOS did not apply the requested DNS settings")
+    }
+    Ok(())
+}
+
 pub fn acquire(system: &mut impl System, store: &mut impl JournalStore) -> Result<()> {
     restore(system, store)?;
     let mut journal = Journal {
@@ -65,7 +80,7 @@ pub fn acquire(system: &mut impl System, store: &mut impl JournalStore) -> Resul
             let _ = restore(system, store);
             return Err(error);
         }
-        if let Err(error) = system.set(&name, &journal.applied) {
+        if let Err(error) = set_verified(system, &name, &journal.applied) {
             let _ = restore(system, store);
             return Err(error);
         }
@@ -93,7 +108,7 @@ pub fn restore(system: &mut impl System, store: &mut impl JournalStore) -> Resul
         }
         match system.get(&name) {
             Ok(current) => {
-                if current == journal.applied && system.set(&name, previous).is_err() {
+                if current == journal.applied && set_verified(system, &name, previous).is_err() {
                     incomplete = true;
                     continue;
                 }
@@ -225,7 +240,12 @@ impl System for MacSystem {
         } else {
             arguments.extend(values.iter().map(String::as_str));
         }
-        Self::networksetup(&arguments).map(|_| ())
+        // A successful DNS setter has no output. Some macOS failures are printed
+        // to stdout with exit code zero; do not treat them as applied settings.
+        if !Self::networksetup(&arguments)?.is_empty() {
+            bail!("macOS did not accept the requested DNS change")
+        }
+        Ok(())
     }
     fn flush(&mut self) -> Result<()> {
         crate::runtime::command_output(
