@@ -745,7 +745,7 @@ impl Brewhale {
                     .child(self.button("connect", if can_disconnect { "Disconnect" } else { "Connect" },
                         Work::Tunnel(if can_disconnect { "down" } else { "up" }.into()), cx)
                         .w(px(160.)).h(px(48.))
-                        .when(!can_disconnect, |b| theme::primary_button(b, cx))
+                        .map(|b| theme::primary_button(b, cx))
                         .disabled_style(self.busy.is_some() || stopping || (!can_disconnect && (s.nodes.is_empty() || self.status_error.is_some() || s.tun.helper_update_required)), cx))))
             .when(s.tun.helper_update_required, |d| {
                 d.child(row().gap_3()
