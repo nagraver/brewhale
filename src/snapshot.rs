@@ -133,16 +133,23 @@ pub fn from_state(home: &Path, state: &State, mut tun: Value) -> Value {
         let name = crate::profiles::clean(name);
         tun["server"]["name"] = json!(name);
     }
-    let actual_name = tun
-        .get("server")
-        .and_then(|s| s.get("name"))
-        .and_then(Value::as_str)
-        .filter(|v| !v.is_empty());
-    let connected = tun.get("state").and_then(Value::as_str) == Some("on");
-    let server_name = match actual_name {
-        Some(name) if tun["server"]["automatic"] == true => format!("Automatic — {name}"),
-        Some(name) => name.to_owned(),
-        None if connected => "Connected server unavailable".into(),
+    // Older controllers could briefly report the previous server alongside
+    // a new applied ID. Never label that endpoint as the active selection.
+    let active = matches!(tun["state"].as_str(), Some("on" | "starting"));
+    let actual = tun["server"]["name"].as_str().filter(|v| !v.is_empty());
+    let server_name = match tun["applied_selected"].as_str().filter(|_| active) {
+        Some("auto") if tun["server"]["automatic"] == true => actual
+            .map(|name| format!("Automatic — {name}"))
+            .unwrap_or_else(|| "Automatic".into()),
+        Some("auto") => "Automatic".into(),
+        Some(id) => nodes
+            .iter()
+            .find(|node| node["id"] == id)
+            .and_then(|node| node["name"].as_str())
+            .or_else(|| actual.filter(|_| tun["server"]["id"] == id))
+            .unwrap_or("Server unavailable")
+            .to_owned(),
+        None if tun["state"] == "on" => actual.unwrap_or("Server unavailable").to_owned(),
         None => desired.clone(),
     };
     json!({"protocol":crate::PROTOCOL_VERSION,"version":crate::VERSION,"home":home,"selected":state.selected,"serverName":server_name,"desiredServerName":desired,"defaultRoute":state.default_route,"nodes":nodes,"subscriptions":subscriptions,"rules":state.rules,"presets":presets,"dns":dns,"dnsRedacted":dns_redacted,"geodata":geodata,"tun":tun})

@@ -105,6 +105,8 @@ pub struct State {
     pub subscriptions: IndexMap<String, Subscription>,
     pub rules: Vec<Rule>,
     pub selected: String,
+    /// Distinguishes two explicit attempts to switch to the same server.
+    pub selection_revision: u64,
     #[serde(rename = "default")]
     pub default_route: String,
     pub test_url: String,
@@ -122,6 +124,7 @@ impl Default for State {
             subscriptions: IndexMap::new(),
             rules: Vec::new(),
             selected: "auto".into(),
+            selection_revision: 0,
             default_route: "proxy".into(),
             test_url: "https://www.gstatic.com/generate_204".into(),
             presets: IndexMap::new(),

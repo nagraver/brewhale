@@ -22,6 +22,7 @@ const SERVICE_ROOT: &str = "/Library/Application Support/brewhale";
 // Existing controllers must remain reachable until an orderly helper upgrade.
 const LEGACY_SERVICE_ROOT: &str = "/Library/Application Support/vctl";
 const DNS_RECOVERY_VERSION: u64 = 1;
+const LIVE_SWITCH_VERSION: u64 = 1;
 const DNS_RECOVERY_PENDING: &str =
     "System DNS recovery is pending; Brewhale will retry automatically";
 const RECOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
@@ -532,6 +533,8 @@ fn connection_snapshot(value: Value) -> Result<Value> {
         .cloned()
         .context("System helper returned no connection state")?;
     status["helper_update_required"] = json!(update_required);
+    status["switch_update_required"] =
+        json!(value["liveSwitchVersion"].as_u64().unwrap_or(0) < LIVE_SWITCH_VERSION);
     Ok(status)
 }
 
@@ -1241,9 +1244,11 @@ impl Controller {
     fn action(&self, action: &str) -> Result<Value> {
         let ticket = self.admission.ticket();
         match action {
-            "status" => Ok(
-                json!({"ready":true,"protocol":crate::PROTOCOL_VERSION,"version":crate::VERSION,"dnsRecoveryVersion":DNS_RECOVERY_VERSION,"tun":self.status()}),
-            ),
+            "status" => Ok(json!({
+                "ready": true, "protocol": crate::PROTOCOL_VERSION, "version": crate::VERSION,
+                "dnsRecoveryVersion": DNS_RECOVERY_VERSION, "liveSwitchVersion": LIVE_SWITCH_VERSION,
+                "tun": self.status()
+            })),
             "up" => self.up(ticket),
             "down" => self.down(),
             "restart" => self.restart(ticket),

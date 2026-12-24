@@ -24,6 +24,8 @@ trait Engine {
     fn start(&mut self, config: &Value) -> Result<()>;
     fn stop(&mut self) -> Result<()>;
     fn ready(&mut self) -> Result<()>;
+    fn running(&mut self) -> bool;
+    fn cancelled(&self) -> bool;
 }
 #[derive(Debug, PartialEq, Eq)]
 enum Replacement {
@@ -34,28 +36,58 @@ enum Replacement {
 fn replace(
     engine: &mut impl Engine,
     candidate: &Value,
-    previous: Option<&Value>,
-    force: bool,
+    previous: &Value,
+    mut verify_dns: impl FnMut() -> Result<()>,
 ) -> Result<Replacement> {
-    if !force && previous == Some(candidate) {
-        return Ok(Replacement::Applied);
-    }
-    engine.stop()?;
-    if engine
-        .start(candidate)
-        .and_then(|()| engine.ready())
-        .is_ok()
-    {
-        return Ok(Replacement::Applied);
-    }
-    engine.stop()?;
-    if let Some(previous) = previous {
-        if engine.start(previous).and_then(|()| engine.ready()).is_ok() {
-            return Ok(Replacement::Restored);
-        }
+    // The global TUN lease and original DNS journal stay with this worker.
+    // The rollback must pass the same checks as the requested connection.
+    for (config, outcome) in [
+        (candidate, Replacement::Applied),
+        (previous, Replacement::Restored),
+    ] {
         engine.stop()?;
+        if engine.cancelled() {
+            bail!("Connection cancelled")
+        }
+        if engine.start(config).is_ok()
+            && engine.ready().is_ok()
+            && !engine.cancelled()
+            && verify_dns().is_ok()
+            && engine.running()
+            && !engine.cancelled()
+        {
+            return Ok(outcome);
+        }
     }
+    engine.stop()?;
     Ok(Replacement::Failed)
+}
+
+/// Keep DNS pointed at the tunnel throughout a restart. Re-acquiring it would
+/// briefly restore the user's resolvers and overwrite concurrent manual edits.
+fn verify_tunnel_dns(
+    system: &mut impl crate::dns::System,
+    store: &mut impl crate::dns::JournalStore,
+) -> Result<()> {
+    check_tunnel_dns(system, store)?;
+    system.flush()
+}
+
+fn check_tunnel_dns(
+    system: &mut impl crate::dns::System,
+    store: &mut impl crate::dns::JournalStore,
+) -> Result<()> {
+    let journal = store.load()?.context("Missing DNS recovery journal")?;
+    let services = system.active_services()?;
+    if journal.applied != [crate::dns::TUN_DNS] || services.is_empty() {
+        bail!("Cannot verify tunnel DNS")
+    }
+    for name in services {
+        if !journal.previous.contains_key(&name) || system.get(&name)? != journal.applied {
+            bail!("System DNS changed during reconnect")
+        }
+    }
+    Ok(())
 }
 
 pub struct CommandOutput {
@@ -436,6 +468,9 @@ fn terminal_state(
 pub struct Status {
     pub connection_state: ConnectionState,
     pub applied_selected: Option<String>,
+    /// Last completed selection attempt, including a rejected switch.
+    #[serde(default)]
+    pub selection_revision: u64,
     pub server: Option<Value>,
     pub error: Option<String>,
     pub updated: f64,
@@ -451,6 +486,7 @@ impl Status {
         Self {
             connection_state,
             applied_selected: None,
+            selection_revision: 0,
             server: None,
             error: None,
             updated: crate::model::now(),
@@ -459,6 +495,24 @@ impl Status {
             completed_operation: None,
             operation_error: None,
         }
+    }
+    fn connected(
+        &mut self,
+        engine: &Xray,
+        state: &State,
+        config: &Value,
+        request: u64,
+    ) -> Result<()> {
+        let server = actual_selection(&engine.core, &engine.directory, state, config);
+        if engine.cancelled() {
+            bail!("Connection cancelled")
+        }
+        self.connection_state = ConnectionState::Connected;
+        self.applied_selected = Some(state.selected.clone());
+        self.server = server;
+        self.core_pid = engine.child.as_ref().map(OwnedChild::id);
+        self.selection_revision = request;
+        self.save(&engine.directory)
     }
     pub(crate) fn save(&mut self, runtime: &Path) -> Result<()> {
         self.updated = crate::model::now();
@@ -475,7 +529,12 @@ impl Status {
             ConnectionState::Stopped => "off",
             ConnectionState::Failed => "unknown",
         };
-        json!({"state":legacy,"connection_state":self.connection_state,"installed":installed,"server":self.server,"applied_selected":self.applied_selected,"error":self.error,"protocol":crate::PROTOCOL_VERSION})
+        json!({
+            "state": legacy, "connection_state": self.connection_state, "installed": installed,
+            "server": self.server, "applied_selected": self.applied_selected,
+            "selection_revision": self.selection_revision, "error": self.error,
+            "protocol": crate::PROTOCOL_VERSION,
+        })
     }
 }
 pub(crate) fn read_status(runtime: &Path) -> Result<Status> {
@@ -531,8 +590,27 @@ impl Xray {
     }
 }
 impl Engine for Xray {
+    fn running(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_some_and(|child| matches!(child.exited(), Ok(false)))
+    }
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
     fn start(&mut self, config: &Value) -> Result<()> {
-        if self.cancel.load(Ordering::Relaxed) {
+        if self.tun {
+            // macOS can keep routes briefly after Xray exits, and may reuse
+            // the same utun number. Observe the old route disappear first.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !self.cancelled() && !matches!(tunnel_route(), Ok(false)) {
+                if Instant::now() >= deadline {
+                    bail!("Previous tunnel route is still active")
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        if self.cancelled() {
             bail!("Connection cancelled")
         }
         if let Some((_, url)) = self.probe_urls.iter().find(|(known, _)| known == config) {
@@ -562,6 +640,9 @@ impl Engine for Xray {
             &serde_json::to_vec(&journal)?,
             0o600,
         )?;
+        if self.cancelled() {
+            bail!("Connection cancelled")
+        }
         child.authorize_engine()?;
         self.child = Some(child);
         Ok(())
@@ -621,7 +702,8 @@ impl Engine for Xray {
             if let Ok(response) = client.get(url.clone()).send()
                 && response.status().is_success()
                 && !child.exited()?
-                && (!self.tun || tun_route_ready())
+                && (!self.tun || matches!(tunnel_route(), Ok(true)))
+                && !self.cancelled()
             {
                 return Ok(());
             }
@@ -631,17 +713,31 @@ impl Engine for Xray {
     }
 }
 
-fn tun_route_ready() -> bool {
-    command_output(
+fn tunnel_route() -> Result<bool> {
+    let result = command_output(
         Command::new("/sbin/route").args(["-n", "get", crate::dns::TUN_DNS]),
         Duration::from_secs(2),
         8192,
-    )
-    .is_ok_and(|result| {
-        result.success
-            && String::from_utf8_lossy(&result.stdout).contains("gateway: 172.28.0.1")
-            && String::from_utf8_lossy(&result.stdout).contains("interface: utun")
-    })
+    )?;
+    if !result.success {
+        bail!("Cannot inspect tunnel route")
+    }
+    is_tunnel_route(&String::from_utf8_lossy(&result.stdout))
+}
+
+fn is_tunnel_route(output: &str) -> Result<bool> {
+    let field = |key| {
+        output
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(key).map(str::trim))
+    };
+    let interface = field("interface:")
+        .filter(|s| !s.is_empty())
+        .context("Missing route interface")?;
+    Ok(field("gateway:") == Some("172.28.0.1")
+        && interface
+            .strip_prefix("utun")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
 }
 fn process_command(pid: u32) -> Result<String> {
     let result = command_output(
@@ -1059,6 +1155,8 @@ fn actual_selection(core: &Path, runtime: &Path, state: &State, config: &Value) 
 
 fn fingerprint(state: &State) -> Result<Vec<u8>> {
     let mut state = state.clone();
+    // A new request for the already active server only needs acknowledgement.
+    state.selection_revision = 0;
     state.extra.clear();
     for subscription in state.subscriptions.values_mut() {
         subscription.updated = 0.0;
@@ -1075,6 +1173,26 @@ fn fingerprint(state: &State) -> Result<Vec<u8>> {
         asset.extra.clear();
     }
     Ok(serde_json::to_vec(&state)?)
+}
+
+struct Rejected {
+    fingerprint: Vec<u8>,
+    retry_at: Option<Instant>,
+}
+
+impl Rejected {
+    fn new(fingerprint: Vec<u8>, switching_server: bool) -> Self {
+        Self {
+            fingerprint,
+            // Never unexpectedly switch the user's server a minute after a
+            // failed attempt. A fresh explicit request bypasses this backoff.
+            retry_at: (!switching_server).then(|| Instant::now() + Duration::from_secs(60)),
+        }
+    }
+
+    fn blocks(&self, revision: &[u8]) -> bool {
+        self.fingerprint == revision && self.retry_at.is_none_or(|at| Instant::now() < at)
+    }
 }
 
 fn reconnect_request(runtime: &Path) -> Option<String> {
@@ -1145,21 +1263,18 @@ pub fn serve(profile: &Path, core: &Path, runtime: &Path, uid: u32) -> Result<()
             &mut crate::dns::MacSystem,
             &mut crate::dns::FileJournal::new(runtime),
         )?;
-        status.connection_state = ConnectionState::Connected;
-        status.applied_selected = Some(initial.selected.clone());
-        status.core_pid = engine.child.as_ref().map(OwnedChild::id);
-        status.save(runtime)?;
+        status.connected(
+            &engine,
+            &applied_state,
+            &applied_config,
+            initial.selection_revision,
+        )?;
         let mut applied = fingerprint(&initial)?;
-        let mut rejected: Option<Vec<u8>> = None;
-        let mut retry_at = Instant::now();
+        let mut rejected: Option<Rejected> = None;
         let mut refresh_at = Instant::now();
-        let mut selection_at = Instant::now();
+        let mut selection_at = Instant::now() + Duration::from_secs(3);
         while !cancel.load(Ordering::Relaxed) && unsafe { libc::getppid() } == parent {
-            if engine
-                .child
-                .as_mut()
-                .is_none_or(|child| child.exited().unwrap_or(true))
-            {
+            if !engine.running() {
                 bail!("The network engine exited unexpectedly")
             }
             if refresh
@@ -1181,24 +1296,37 @@ pub fn serve(profile: &Path, core: &Path, runtime: &Path, uid: u32) -> Result<()
                 )
                 .ok();
             }
-            if Instant::now() >= selection_at {
-                status.server = actual_selection(core, runtime, &applied_state, &applied_config);
-                status.save(runtime)?;
-                selection_at = Instant::now() + Duration::from_secs(3);
-            }
             let operation = reconnect_request(runtime)
                 .filter(|id| status.completed_operation.as_ref() != Some(id));
             match store
                 .read()
                 .and_then(|state| fingerprint(&state).map(|revision| (state, revision)))
             {
+                Ok((current, revision)) if operation.is_none() && revision == applied => {
+                    if status.selection_revision != current.selection_revision
+                        || status.connection_state != ConnectionState::Connected
+                        || status.error.is_some()
+                    {
+                        rejected = None;
+                        status.error = None;
+                        status.connected(
+                            &engine,
+                            &applied_state,
+                            &applied_config,
+                            current.selection_revision,
+                        )?;
+                        selection_at = Instant::now() + Duration::from_secs(3);
+                    }
+                }
                 Ok((current, revision))
                     if operation.is_some()
-                        || revision != applied
-                            && (rejected.as_ref() != Some(&revision)
-                                || Instant::now() >= retry_at) =>
+                        || status.selection_revision != current.selection_revision
+                        || !rejected.as_ref().is_some_and(|item| item.blocks(&revision)) =>
                 {
+                    let switching_server = current.selected != applied_state.selected;
+                    let force = switching_server || operation.is_some();
                     status.connection_state = ConnectionState::Starting;
+                    status.error = None;
                     status.save(runtime)?;
                     let update = candidate(core, profile, runtime, &current).and_then(
                         |(state, mut config)| {
@@ -1206,85 +1334,109 @@ pub fn serve(profile: &Path, core: &Path, runtime: &Path, uid: u32) -> Result<()
                             // an unchanged profile must not restart just because
                             // its generated fallback is the first subscription node.
                             seed_auto_fallback(&mut config, auto_fallback(&applied_config));
-                            if config != applied_config || operation.is_some() {
+                            if force || config != applied_config {
                                 let selected =
                                     preflight(core, runtime, &state, Arc::clone(&cancel))?;
                                 seed_auto_fallback(&mut config, selected.as_deref());
+                                // Do not tear down the working tunnel if macOS
+                                // has already changed DNS ownership underneath us.
+                                check_tunnel_dns(
+                                    &mut crate::dns::MacSystem,
+                                    &mut crate::dns::FileJournal::new(runtime),
+                                )?;
                             }
                             Ok((state, config))
                         },
                     );
-                    match update {
+                    if engine.cancelled() {
+                        break;
+                    }
+                    // Validation and preflight run with the old TUN still up.
+                    // Do not tear it down for a selection already superseded.
+                    let latest = store.read();
+                    if let Ok(latest) = &latest
+                        && (latest.selection_revision != current.selection_revision
+                            || latest.selected != current.selected)
+                    {
+                        continue;
+                    }
+                    // A read failure cannot confirm intent either. Reject the
+                    // attempt without replacing the still working connection.
+                    match latest.and(update) {
                         Ok((state, config)) => {
-                            if config != applied_config || operation.is_some() {
-                                status.connection_state = ConnectionState::Starting;
-                                status.save(runtime)?;
-                            }
                             let previous_url = engine.test_url.clone();
                             engine.test_url = current.test_url.clone();
-                            engine.probe_urls = vec![
-                                (applied_config.clone(), previous_url.clone()),
-                                (config.clone(), current.test_url.clone()),
-                            ];
-                            match replace(
-                                &mut engine,
-                                &config,
-                                Some(&applied_config),
-                                operation.is_some(),
-                            )? {
+                            let outcome = if force || config != applied_config {
+                                engine.probe_urls = vec![
+                                    (applied_config.clone(), previous_url.clone()),
+                                    (config.clone(), current.test_url.clone()),
+                                ];
+                                let outcome =
+                                    replace(&mut engine, &config, &applied_config, || {
+                                        verify_tunnel_dns(
+                                            &mut crate::dns::MacSystem,
+                                            &mut crate::dns::FileJournal::new(runtime),
+                                        )
+                                    })?;
+                                engine.probe_urls.clear();
+                                outcome
+                            } else {
+                                Replacement::Applied
+                            };
+                            match outcome {
                                 Replacement::Applied => {
                                     applied_state = state;
                                     applied_config = config;
                                     applied = revision;
                                     rejected = None;
-                                    status.error = None;
-                                    status.applied_selected = Some(current.selected);
                                 }
                                 Replacement::Restored => {
                                     engine.test_url = previous_url;
-                                    rejected = Some(revision);
-                                    status.error=Some("New configuration failed; previous connection was restored".into());
-                                    retry_at = Instant::now() + Duration::from_secs(60);
+                                    rejected = Some(Rejected::new(revision, switching_server));
+                                    status.error = Some("New configuration failed; previous connection was restored".into());
                                 }
                                 Replacement::Failed => bail!(
                                     "New configuration and recovery both failed; VPN was stopped"
                                 ),
                             }
-                            if let Some(operation) = operation.clone() {
-                                status.completed_operation = Some(operation);
-                                status.operation_error = status.error.clone();
-                            }
-                            status.connection_state = ConnectionState::Connected;
-                            status.core_pid = engine.child.as_ref().map(OwnedChild::id);
-                            status.save(runtime)?;
                         }
                         Err(_) => {
-                            status.connection_state = ConnectionState::Connected;
-                            rejected = Some(revision);
-                            retry_at = Instant::now() + Duration::from_secs(60);
+                            rejected = Some(Rejected::new(revision, switching_server));
                             status.error = Some(
                                 "Could not apply settings; the previous connection remains active"
                                     .into(),
                             );
-                            if let Some(operation) = operation.clone() {
-                                status.completed_operation = Some(operation);
-                                status.operation_error = status.error.clone();
-                            }
-                            status.save(runtime)?;
                         }
                     }
+                    if let Some(operation) = operation {
+                        status.completed_operation = Some(operation);
+                        status.operation_error = status.error.clone();
+                    }
+                    status.connected(
+                        &engine,
+                        &applied_state,
+                        &applied_config,
+                        current.selection_revision,
+                    )?;
+                    selection_at = Instant::now() + Duration::from_secs(3);
                 }
                 Err(_) => {
+                    status.connection_state = ConnectionState::Connected;
                     status.error = Some(
                         "Cannot read saved settings; the previous connection remains active".into(),
                     );
-                    if let Some(operation) = operation.clone() {
+                    if let Some(operation) = operation {
                         status.completed_operation = Some(operation);
                         status.operation_error = status.error.clone();
                     }
                     status.save(runtime)?;
                 }
                 _ => (),
+            }
+            if Instant::now() >= selection_at {
+                status.server = actual_selection(core, runtime, &applied_state, &applied_config);
+                status.save(runtime)?;
+                selection_at = Instant::now() + Duration::from_secs(3);
             }
             for _ in 0..10 {
                 if cancel.load(Ordering::Relaxed) {
@@ -1296,6 +1448,7 @@ pub fn serve(profile: &Path, core: &Path, runtime: &Path, uid: u32) -> Result<()
         Ok(())
     })();
     status.connection_state = ConnectionState::Stopping;
+    status.error = None;
     let _ = status.save(runtime);
     drop(refresh);
     let stop = engine.stop();

@@ -73,6 +73,8 @@ pub struct Connection {
     pub connection_state: Option<String>,
     #[serde(default)]
     pub helper_update_required: bool,
+    #[serde(default)]
+    pub switch_update_required: bool,
 }
 
 impl Connection {
@@ -87,12 +89,13 @@ impl Connection {
 
     pub fn title(&self) -> &'static str {
         match self.connection_state.as_deref() {
-            Some("stopping") => "Disconnecting",
+            Some("stopping") => "Disconnecting…",
             Some("failed") => "Connection failed",
             _ => match self.state.as_str() {
                 "on" => "Connected",
                 "off" => "Disconnected",
-                "starting" => "Connecting",
+                "starting" if self.applied_selected.is_some() => "Reconnecting…",
+                "starting" => "Connecting…",
                 _ => "Status unavailable",
             },
         }
@@ -114,8 +117,6 @@ pub struct Snapshot {
     pub selected: String,
     #[serde(rename = "serverName")]
     pub server_name: String,
-    #[serde(rename = "desiredServerName")]
-    pub desired_server_name: Option<String>,
     #[serde(rename = "defaultRoute")]
     pub default_route: String,
     pub nodes: Vec<Server>,
@@ -127,6 +128,27 @@ pub struct Snapshot {
     pub dns_redacted: Option<bool>,
     pub geodata: Option<BTreeMap<String, Asset>>,
     pub tun: Connection,
+}
+
+impl Snapshot {
+    pub fn displayed_selection(&self) -> &str {
+        if self.tun.active()
+            && let Some(id) = self.tun.applied_selected.as_deref()
+        {
+            return id;
+        }
+        &self.selected
+    }
+
+    pub fn server_label(&self, id: &str) -> &str {
+        if id == "auto" {
+            return "Automatic";
+        }
+        self.nodes
+            .iter()
+            .find(|node| node.id == id)
+            .map_or("Server", |node| node.name.as_str())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

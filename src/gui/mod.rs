@@ -81,6 +81,7 @@ impl Page {
 #[derive(Clone)]
 enum Work {
     Command(Vec<String>, Option<String>),
+    Select(String),
     Tunnel(String),
     Edit(String),
     Copy(String),
@@ -88,6 +89,7 @@ enum Work {
 }
 enum Reply {
     Snapshot(u64, Result<Box<Snapshot>, String>),
+    Connection(u64, Result<String, String>, Result<Box<Snapshot>, String>),
     Complete(Result<String, String>, bool),
     Edit(String, Result<SubscriptionDetails, String>),
     Copy(Result<SubscriptionDetails, String>),
@@ -123,7 +125,7 @@ struct Brewhale {
     editor_cancel: Option<Arc<AtomicBool>>,
     pending_editor: Option<EditorKind>,
     confirmation: Option<Confirmation>,
-    details: Option<String>,
+    details: Option<(&'static str, String)>,
     subscription_details: Option<String>,
     subscription_display: DisplayPreferences,
     display_options_open: bool,
@@ -360,6 +362,29 @@ impl Brewhale {
             ));
         });
     }
+    fn apply_snapshot(
+        &mut self,
+        result: Result<Box<Snapshot>, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(value) = result else {
+            self.status_error =
+                Some("Status unavailable. Retry to refresh the connection state.".into());
+            return;
+        };
+        // Keep a new service error readable until dismissal. Do not redisplay
+        // the same error on every background poll.
+        if let Some(message) = value.tun.error.as_deref().filter(|s| !s.is_empty())
+            && self.snapshot.as_ref().and_then(|s| s.tun.error.as_deref()) != Some(message)
+            && self.error.is_none()
+        {
+            self.error = Some(message.into());
+        }
+        self.snapshot = Some(*value);
+        self.sync_default_route_select(window, cx);
+        self.status_error = None;
+    }
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = false;
         while let Ok(reply) = self.receiver.try_recv() {
@@ -368,21 +393,20 @@ impl Brewhale {
                 Reply::Snapshot(generation, result) => {
                     self.refreshing = false;
                     if generation == self.generation {
-                        self.pending_selection = None;
-                        match result {
-                            Ok(value) => {
-                                self.snapshot = Some(*value);
-                                self.sync_default_route_select(window, cx);
-                                self.status_error = None;
-                            }
-                            Err(_) => {
-                                self.status_error = Some(
-                                    "Status unavailable. Retry to refresh the connection state."
-                                        .into(),
-                                )
-                            }
-                        }
+                        self.apply_snapshot(result, window, cx);
+                    } else {
+                        self.refresh();
                     }
+                }
+                Reply::Connection(generation, result, snapshot)
+                    if generation == self.generation =>
+                {
+                    // Finish the transition and publish the resulting snapshot
+                    // in the same frame. A late reply cannot undo Disconnect.
+                    self.busy = None;
+                    self.pending_selection = None;
+                    self.error = result.err();
+                    self.apply_snapshot(snapshot, window, cx);
                 }
                 Reply::Complete(result, close_editor) => {
                     self.busy = None;
@@ -406,7 +430,6 @@ impl Brewhale {
                             self.refresh();
                         }
                         Err(error) => {
-                            self.pending_selection = None;
                             self.sync_default_route_select(window, cx);
                             if close_editor && let Some(editor) = &self.editor {
                                 editor.update(cx, |editor, cx| {
@@ -444,7 +467,7 @@ impl Brewhale {
                     self.busy = None;
                     match result {
                         Ok(text) => {
-                            self.details = Some(text);
+                            self.details = Some(("Rules", text));
                             self.focus_modal = true;
                         }
                         Err(error) => self.error = Some(error),
@@ -472,7 +495,16 @@ impl Brewhale {
             self.copied = None;
             changed = true;
         }
-        if self.last_refresh.elapsed() > Duration::from_secs(3) {
+        let interval = if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.tun.state == "starting")
+        {
+            Duration::from_millis(400)
+        } else {
+            Duration::from_secs(3)
+        };
+        if self.last_refresh.elapsed() > interval {
             self.refresh();
         }
         if changed {
@@ -480,12 +512,37 @@ impl Brewhale {
         }
     }
     fn work(&mut self, label: &str, work: Work, close_editor: bool, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        let interrupt =
+            self.pending_selection.is_some() && matches!(&work, Work::Tunnel(a) if a == "down");
+        if self.busy.is_some() && !interrupt {
             return;
         }
-        self.busy = Some(label.into());
+        self.pending_selection = None;
+        self.busy = Some(
+            match &work {
+                Work::Select(id) => {
+                    self.pending_selection = Some(id.clone());
+                    if self.snapshot.as_ref().is_some_and(|s| s.tun.active()) {
+                        "Reconnecting…"
+                    } else {
+                        "Selecting server…"
+                    }
+                }
+                Work::Tunnel(action) => match action.as_str() {
+                    "up" => "Connecting…",
+                    "down" => "Disconnecting…",
+                    "install" => "Installing helper…",
+                    "recover" => "Restoring DNS…",
+                    "uninstall" => "Removing helper…",
+                    _ => label,
+                },
+                _ => label,
+            }
+            .into(),
+        );
         self.error = None;
         self.generation += 1;
+        let generation = self.generation;
         let backend = self.backend.clone();
         let tx = self.sender.clone();
         let cancel = if close_editor
@@ -500,6 +557,13 @@ impl Brewhale {
             None
         };
         std::thread::spawn(move || {
+            let connection_reply = |result: anyhow::Result<String>| {
+                Reply::Connection(
+                    generation,
+                    result.map_err(|e| e.to_string()),
+                    backend.snapshot().map(Box::new).map_err(|e| e.to_string()),
+                )
+            };
             let reply = match work {
                 Work::Command(args, input) => Reply::Complete(
                     match cancel {
@@ -509,10 +573,8 @@ impl Brewhale {
                     .map_err(|e| e.to_string()),
                     close_editor,
                 ),
-                Work::Tunnel(action) => Reply::Complete(
-                    backend.tunnel(&action).map_err(|e| e.to_string()),
-                    close_editor,
-                ),
+                Work::Tunnel(action) => connection_reply(backend.tunnel(&action)),
+                Work::Select(id) => connection_reply(backend.run(&["use".into(), id], None)),
                 Work::Edit(key) => {
                     let result = backend
                         .subscription_details(&key)
@@ -651,15 +713,26 @@ impl Brewhale {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        if snapshot.selected == id
+        if (snapshot.selected == id && snapshot.displayed_selection() == id)
+            || snapshot.tun.state == "starting"
+            || self.status_error.is_some()
             || (id != "auto" && !snapshot.nodes.iter().any(|node| node.id == id))
         {
             return;
         }
-        self.pending_selection = Some(id.to_owned());
-        // `use` saves the choice. Only the running service decides whether a
-        // live connection needs updating; selecting while offline stays offline.
-        self.command("Selecting server…", vec!["use".into(), id.into()], cx);
+        if snapshot.tun.active() && snapshot.tun.switch_update_required {
+            self.show_helper_update(cx);
+            return;
+        }
+        self.work("Selecting server…", Work::Select(id.into()), false, cx);
+    }
+    fn show_helper_update(&mut self, cx: &mut Context<Self>) {
+        self.details = Some((
+            "Update system helper",
+            "Disconnect the VPN, then click Update helper to enable live server switching.".into(),
+        ));
+        self.focus_modal = true;
+        cx.notify();
     }
     fn subscription_menu(&self, key: String, name: String, cx: &mut Context<Self>) -> AnyElement {
         let view = cx.entity().downgrade();
@@ -722,48 +795,158 @@ impl Brewhale {
             )
             .into_any_element()
     }
+    fn status_bar(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let snapshot = self.snapshot.as_ref();
+        let tun = snapshot.map(|s| &s.tun);
+        let error = self.error.as_ref().or(self.status_error.as_ref());
+        let connected = tun.is_some_and(|t| t.state == "on") && self.status_error.is_none();
+        let helper_update =
+            tun.is_some_and(|t| t.helper_update_required || t.switch_update_required);
+        let mut bar = row()
+            .absolute()
+            .inset_0()
+            .gap_2()
+            .overflow_hidden()
+            .text_size(px(13.))
+            .text_color(colors.muted);
+        let (message, color, dot) = if let Some(busy) = &self.busy {
+            let label = match (snapshot, &self.pending_selection) {
+                (Some(s), Some(id)) => format!("{busy}  {}", s.server_label(id)),
+                _ => busy.clone(),
+            };
+            (label, colors.accent, colors.accent)
+        } else if let Some(error) = error {
+            (
+                error.split_whitespace().collect::<Vec<_>>().join(" "),
+                colors.error,
+                colors.error,
+            )
+        } else if let Some(s) = snapshot {
+            let mut label = s.tun.title().to_owned();
+            if self.page != Page::Servers && connected {
+                label.push_str(" · ");
+                label.push_str(&s.server_name);
+            }
+            (
+                label,
+                colors.muted,
+                if connected {
+                    colors.success
+                } else {
+                    colors.disabled
+                },
+            )
+        } else {
+            ("Loading…".into(), colors.muted, colors.disabled)
+        };
+        bar = bar
+            .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(dot))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(color)
+                    .child(message),
+            );
+        let action = |id: &'static str, label: &'static str| {
+            control(id, cx)
+                .label(label)
+                .h(px(26.))
+                .text_size(px(13.))
+                .flex_shrink_0()
+        };
+        if self.busy.is_none() {
+            if let Some(message) = self.error.clone() {
+                bar = bar
+                    .child(action("status-details", "Details").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.details = Some(("Error details", message.clone()));
+                            this.focus_modal = true;
+                            cx.notify();
+                        },
+                    )))
+                    .child(action("dismiss-error", "Dismiss").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.error = None;
+                            cx.notify();
+                        },
+                    )));
+            } else if self.status_error.is_some() {
+                bar = bar.child(
+                    action("retry-status", "Retry")
+                        .on_click(cx.listener(|this, _, _, _| this.refresh())),
+                );
+            } else if helper_update {
+                let active = tun.is_some_and(|t| t.active());
+                bar = bar.child(
+                    action("update-helper", "Update helper")
+                        .text_color(colors.warning)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if active {
+                                this.show_helper_update(cx);
+                            } else {
+                                this.work(
+                                    "Installing helper…",
+                                    Work::Tunnel("install".into()),
+                                    false,
+                                    cx,
+                                );
+                            }
+                        })),
+                );
+            }
+        }
+        if let Some(s) = snapshot
+            && self.subscription_display.enabled(Field::ServerCount)
+        {
+            bar = bar.child(
+                div()
+                    .flex_shrink_0()
+                    .child(format!("{} servers", s.nodes.len())),
+            );
+        }
+        // The native title bar uses an intrinsic minimum width. Lay out its
+        // contents inside the available space so long text cannot push the
+        // action buttons or count beyond the window.
+        div().relative().flex_1().min_w_0().h(px(32.)).child(bar)
+    }
+
     fn servers(&self, s: &Snapshot, cx: &mut Context<Self>) -> AnyElement {
         let can_disconnect = s.tun.can_disconnect();
         let stopping = s.tun.connection_state.as_deref() == Some("stopping");
         let colors = palette(cx);
-        let choice = self.pending_selection.as_deref().unwrap_or(&s.selected);
-        let selection_disabled = self.busy.is_some() || self.pending_selection.is_some();
-        let status = column().flex_shrink_0().gap_3().pb_4().border_b_1().border_color(colors.border_variant)
-            .child(row().flex_wrap().gap(px(16.))
-                .child(column().flex_1().min_w(px(220.)).gap_1()
-                    .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD)
-                        .child(if self.status_error.is_some() { "Status unavailable" } else { s.tun.title() }))
-                    .child(div().text_size(px(16.)).text_color(colors.muted).overflow_hidden().text_ellipsis().child(s.server_name.clone())))
-                .child(row().flex_shrink_0().gap(px(12.))
-                    .child(control("select-auto", cx)
-                        .label(if self.pending_selection.as_deref() == Some("auto") { "Selecting…" } else if choice == "auto" { "Auto selected" } else { "Auto select" })
-                        .selected_style(choice == "auto", cx)
-                        .w(px(136.))
-                        .tooltip("Selects automatic mode. When connected, checks latency in the background.")
-                        .disabled_style(selection_disabled || s.nodes.is_empty(), cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.select_server("auto", cx))))
-                    .child(self.button("connect", if can_disconnect { "Disconnect" } else { "Connect" },
-                        Work::Tunnel(if can_disconnect { "down" } else { "up" }.into()), cx)
-                        .w(px(160.)).h(px(48.))
-                        .map(|b| theme::primary_button(b, cx))
-                        .disabled_style(self.busy.is_some() || stopping || (!can_disconnect && (s.nodes.is_empty() || self.status_error.is_some() || s.tun.helper_update_required)), cx))))
-            .when(s.tun.helper_update_required, |d| {
-                d.child(row().gap_3()
-                    .child(div().flex_1().text_size(px(14.)).text_color(colors.warning)
-                        .child(if can_disconnect {
-                            "Disconnect, then update the system helper to apply the DNS recovery fix."
-                        } else {
-                            "Update the system helper before connecting to apply the DNS recovery fix."
-                        }))
-                    .child(self.button("update-dns-helper", "Update helper", Work::Tunnel("install".into()), cx)
-                        .disabled_style(self.busy.is_some() || can_disconnect, cx)))
-            })
-            .when_some(s.tun.error.clone().filter(|s| !s.is_empty()), |d, error| {
-                d.child(div().text_size(px(14.)).text_color(colors.warning).child(error))
-            })
-            .when(s.tun.active() && s.tun.applied_selected.as_ref().is_some_and(|id| id != &s.selected), |d| {
-                d.child(div().text_size(px(14.)).text_color(colors.warning).child(format!("Selected: {} · waiting to apply", s.desired_server_name.as_deref().unwrap_or(&s.selected))))
-            });
+        let choice = s.displayed_selection();
+        let selection_disabled =
+            self.busy.is_some() || s.tun.state == "starting" || self.status_error.is_some();
+        let disable_connection = stopping
+            || (self.busy.is_some() && !(can_disconnect && self.pending_selection.is_some()))
+            || (!can_disconnect
+                && (s.nodes.is_empty()
+                    || self.status_error.is_some()
+                    || s.tun.helper_update_required));
+        let status = row()
+            .flex_shrink_0().gap(px(16.)).h(px(66.)).pb_4().border_b_1().border_color(colors.border_variant)
+            .child(div().flex_1().min_w_0().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD)
+                .truncate().child(s.server_name.clone()))
+            .child(row().flex_shrink_0().gap(px(12.))
+                .child(control("select-auto", cx)
+                    .label(if choice == "auto" { "Auto selected" } else { "Auto select" })
+                    .selected_style(choice == "auto", cx)
+                    .w(px(136.))
+                    .tooltip("Selects automatic mode. When connected, checks latency in the background.")
+                    .disabled_style(selection_disabled || s.nodes.is_empty(), cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.select_server("auto", cx))))
+                .child(control("connect", cx)
+                    .label(if can_disconnect { "Disconnect" } else { "Connect" })
+                    .w(px(160.)).h(px(48.))
+                    .map(|b| theme::primary_button(b, cx))
+                    .disabled_style(disable_connection, cx)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let action = if can_disconnect { "down" } else { "up" };
+                        this.work("Updating…", Work::Tunnel(action.into()), false, cx);
+                    }))));
         let query = self.search.read(cx).value().to_lowercase();
         let mut list = column()
             .gap_4()
@@ -1590,110 +1773,22 @@ impl Render for Brewhale {
                 Page::Settings => self.settings(s, cx),
             }
         } else {
-            div()
-                .text_color(muted(cx))
-                .child("Loading Brewhale…")
-                .into_any_element()
+            div().into_any_element()
         };
-        let mut main = column()
+        let main = column()
             .flex_1()
             .min_w_0()
             .h_full()
             .p(px(24.))
             .pr(px(24. - SCROLL_GUTTER))
-            .gap_3();
-        if let Some(error) = self.status_error.clone() {
-            main = main.child(
-                row()
-                    .mr(px(SCROLL_GUTTER))
-                    .gap_3()
-                    .child(div().flex_1().text_color(palette(cx).warning).child(error))
-                    .child(
-                        control("retry-status", cx)
-                            .label("Retry")
-                            .on_click(cx.listener(|this, _, _, _| this.refresh())),
-                    ),
-            );
-        }
-        if let Some(error) = self.error.clone() {
-            main =
-                main.child(
-                    row()
-                        .mr(px(SCROLL_GUTTER))
-                        .gap_3()
-                        .child(div().flex_1().text_color(palette(cx).error).child(error))
-                        .child(control("dismiss-error", cx).label("Dismiss").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.error = None;
-                                cx.notify();
-                            }),
-                        )),
-                );
-        }
-        main = main.child(div().flex_1().min_h_0().child(content));
+            .child(div().flex_1().min_h_0().child(content));
         let modal_open = self.editor.is_some()
             || self.confirmation.is_some()
             || self.details.is_some()
             || self.subscription_details.is_some()
             || self.display_options_open;
         let colors = palette(cx);
-        let mut title_status = row()
-            .w_full()
-            .min_w_0()
-            .gap_2()
-            .text_size(px(13.))
-            .text_color(colors.muted);
-        let progress = self.busy.is_some();
-        let connected = self.snapshot.as_ref().is_some_and(|s| s.tun.state == "on")
-            && self.status_error.is_none();
-        let status_label = self.busy.clone().unwrap_or_else(|| {
-            if self.status_error.is_some() {
-                "Status unavailable".into()
-            } else {
-                self.snapshot
-                    .as_ref()
-                    .map_or("Loading…", |s| s.tun.title())
-                    .into()
-            }
-        });
-        title_status = title_status
-            .child(
-                div()
-                    .size(px(6.))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(if progress {
-                        colors.accent
-                    } else if connected {
-                        colors.success
-                    } else {
-                        colors.disabled
-                    }),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .when(progress, |d| d.text_color(colors.accent))
-                    .child(status_label),
-            );
-        if let Some(snapshot) = &self.snapshot {
-            title_status = title_status
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .child(snapshot.server_name.clone()),
-                )
-                .when(self.subscription_display.enabled(Field::ServerCount), |d| {
-                    d.child(
-                        div()
-                            .flex_shrink_0()
-                            .child(format!("{} servers", snapshot.nodes.len())),
-                    )
-                });
-        }
+        let title_status = self.status_bar(cx);
         let mut root = row()
             .id("brewhale-root")
             .track_focus(&self.focus)
@@ -1798,7 +1893,7 @@ impl Render for Brewhale {
                     ),
             );
         }
-        if let Some(details) = &self.details {
+        if let Some((title, details)) = &self.details {
             root =
                 root.child(
                     self.overlay(cx)
@@ -1813,7 +1908,7 @@ impl Render for Brewhale {
                                 .rounded(px(DIALOG_RADIUS))
                                 .bg(colors.elevated)
                                 .max_h(px(500.))
-                                .child(heading("Rules"))
+                                .child(heading(title))
                                 .child(
                                     div()
                                         .id("details-scroll")

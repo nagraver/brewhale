@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 pub fn default_home() -> PathBuf {
     if let Some(path) = std::env::var_os("BREWHALE_HOME").filter(|value| !value.is_empty()) {
@@ -359,6 +360,16 @@ fn validate_candidate(
     )
 }
 fn commit(store: &Store, core: Option<&Path>, before: State, candidate: State) -> Result<()> {
+    save_candidate(store, core, before, candidate)?;
+    println!("Saved. The running service applies changes automatically.");
+    Ok(())
+}
+fn save_candidate(
+    store: &Store,
+    core: Option<&Path>,
+    before: State,
+    candidate: State,
+) -> Result<()> {
     validate_candidate(store, core, &before, &candidate)?;
     let revision = serde_json::to_vec(&before)?;
     store.update(|current| {
@@ -367,9 +378,90 @@ fn commit(store: &Store, core: Option<&Path>, before: State, candidate: State) -
         }
         *current = candidate;
         Ok(())
-    })?;
-    println!("Saved. The running service applies changes automatically.");
+    })
+}
+
+fn select_server(store: &Store, core: Option<&Path>, before: State, id: String) -> Result<()> {
+    if id != "auto" && !before.nodes().iter().any(|node| node.id == id) {
+        bail!("Unknown node ID");
+    }
+    let status = service::snapshot(&store.home)?;
+    let connected = match status["state"].as_str() {
+        Some("off") => false,
+        Some("on") => true,
+        Some("starting") => bail!("Wait for the current connection change to finish."),
+        _ => bail!("Unable to verify the VPN state. Refresh and try again."),
+    };
+    if before.selected == id && (!connected || status["applied_selected"] == id) {
+        return Ok(());
+    }
+    if connected && status["switch_update_required"] == true {
+        bail!(
+            "To switch servers while connected, disconnect once and choose Settings > Install helper."
+        );
+    }
+    let mut candidate = before.clone();
+    let revision = before.selection_revision.wrapping_add(1);
+    candidate.selection_revision = revision;
+    candidate.selected = id.clone();
+    save_candidate(store, core, before, candidate)?;
+    if connected {
+        // The worker is the sole owner of the tunnel. Never issue an up/restart
+        // here: a concurrent Disconnect must win, including during preflight.
+        await_selection(store, &id, revision, || service::snapshot(&store.home))?;
+    }
     Ok(())
+}
+
+fn await_selection(
+    store: &Store,
+    id: &str,
+    revision: u64,
+    mut status: impl FnMut() -> Result<Value>,
+) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let tun = status()?;
+        match tun["connection_state"].as_str() {
+            Some("stopping" | "stopped") => return Ok(()),
+            Some("connected") if tun["selection_revision"] == revision => {
+                let active = tun["applied_selected"]
+                    .as_str()
+                    .context("Missing active server")?;
+                if active == id {
+                    return Ok(());
+                }
+                // Roll back only our own choice, as the profile owner. A newer
+                // click or subscription refresh must never be overwritten.
+                store.update(|current| {
+                    if current.selection_revision != revision || current.selected != id {
+                        bail!("The server selection has changed.");
+                    }
+                    if active != "auto" && !current.nodes().iter().any(|node| node.id == active) {
+                        bail!("The active server is no longer in the subscription.");
+                    }
+                    current.selected = active.to_owned();
+                    current.selection_revision = revision.wrapping_add(1);
+                    Ok(())
+                })?;
+                bail!(
+                    "Server switch failed. The previous connection is active. Select a server to try again."
+                );
+            }
+            Some("connected" | "starting") => (),
+            _ => bail!("Could not confirm the server switch. Check the VPN status."),
+        }
+        if tun["selection_revision"]
+            .as_u64()
+            .is_some_and(|seen| seen > revision)
+        {
+            bail!("The server selection has changed.");
+        }
+        if Instant::now() >= deadline {
+            bail!("The VPN has not confirmed the server switch. Check the connection status.");
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 fn read_private_url() -> Result<String> {
     let mut input = String::new();
@@ -587,12 +679,7 @@ fn run_operation(store: &Store, core: Option<&Path>, command: HelperCommand) -> 
                 &snapshot::from_state(&store.home, &before, json!({"state":"off"}))["nodes"],
             );
         }
-        HelperCommand::Use { id } => {
-            if id != "auto" && !before.nodes().iter().any(|node| node.id == id) {
-                bail!("Unknown node ID");
-            }
-            candidate.selected = id;
-        }
+        HelperCommand::Use { id } => return select_server(store, core, before, id),
         HelperCommand::Default { route } => {
             if !matches!(route.as_str(), "proxy" | "direct") {
                 bail!("Choose proxy or direct");
