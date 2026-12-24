@@ -152,5 +152,17 @@ pub fn from_state(home: &Path, state: &State, mut tun: Value) -> Value {
         None if tun["state"] == "on" => actual.unwrap_or("Server unavailable").to_owned(),
         None => desired.clone(),
     };
-    json!({"protocol":crate::PROTOCOL_VERSION,"version":crate::VERSION,"home":home,"selected":state.selected,"serverName":server_name,"desiredServerName":desired,"defaultRoute":state.default_route,"nodes":nodes,"subscriptions":subscriptions,"rules":state.rules,"presets":presets,"dns":dns,"dnsRedacted":dns_redacted,"geodata":geodata,"tun":tun})
+    // Keep unavailable IDs in the profile in case the subscription restores
+    // them. The UI only offers currently selectable nodes, never a wider pool.
+    let mut auto_select = state.auto_select.clone();
+    if let Some(ids) = &mut auto_select.servers {
+        ids.retain(|id| seen.contains(id));
+    }
+    json!({
+        "protocol":crate::PROTOCOL_VERSION, "version":crate::VERSION, "home":home,
+        "selected": state.selected, "autoSelect": auto_select,
+        "serverName":server_name, "desiredServerName":desired, "defaultRoute":state.default_route,
+        "nodes":nodes, "subscriptions":subscriptions, "rules":state.rules, "presets":presets,
+        "dns":dns, "dnsRedacted":dns_redacted, "geodata":geodata, "tun":tun
+    })
 }

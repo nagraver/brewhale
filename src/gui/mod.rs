@@ -1,3 +1,4 @@
+mod auto_select;
 mod backend;
 mod display_options;
 mod dropdown;
@@ -5,16 +6,18 @@ mod editor;
 mod models;
 mod preferences;
 mod routing;
+mod servers;
 mod subscription_info;
 mod theme;
 
 use backend::Backend;
-use dropdown::{ActionItem, ActionMenu, SelectEvent, SelectState};
+use brewhale::model::AutoSelect;
+use dropdown::{SelectEvent, SelectState};
 use editor::{Editor, EditorEvent, EditorKind};
 use gpui_kit::assets::IconName as UiIcon;
 use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::{
-    button::{Button, ButtonCustomVariant, ButtonVariants},
+    button::{Button, ButtonVariants},
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
     scroll::ScrollableElement,
@@ -37,13 +40,6 @@ use theme::{
     palette,
 };
 
-const SERVER_PADDING: f32 = 20.;
-const SERVER_GAP: f32 = 12.;
-const PROTOCOL_WIDTH: f32 = 100.;
-const TRANSPORT_WIDTH: f32 = 104.;
-const SECURITY_WIDTH: f32 = 156.;
-const PING_WIDTH: f32 = 92.;
-
 gpui_kit::actions!(
     brewhale_ui,
     [
@@ -55,6 +51,8 @@ gpui_kit::actions!(
         MinimizeWindow,
         CloseWindow,
         OpenSettings,
+        FindServer,
+        CloseSearch,
         DismissOverlay
     ]
 );
@@ -81,6 +79,7 @@ impl Page {
 #[derive(Clone)]
 enum Work {
     Command(Vec<String>, Option<String>),
+    AutoSettings(String),
     Select(String),
     Tunnel(String),
     Edit(String),
@@ -111,11 +110,13 @@ struct Brewhale {
     busy: Option<String>,
     pending_selection: Option<String>,
     search: Entity<InputState>,
+    search_open: bool,
+    auto_dialog: Option<auto_select::Draft>,
     collapsed: HashSet<String>,
     routing_action: Option<String>,
     latency: HashMap<String, LatencyResult>,
     pending_ping: HashSet<String>,
-    ping_cancel: Option<Arc<AtomicBool>>,
+    ping_cancel: Option<(String, Arc<AtomicBool>)>,
     ping_generation: u64,
     generation: u64,
     refreshing: bool,
@@ -146,7 +147,7 @@ impl Drop for Brewhale {
         if let Some(cancel) = &self.editor_cancel {
             cancel.store(true, Ordering::Release);
         }
-        if let Some(cancel) = &self.ping_cancel {
+        if let Some((_, cancel)) = &self.ping_cancel {
             cancel.store(true, Ordering::Relaxed);
         }
     }
@@ -186,7 +187,12 @@ impl Brewhale {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search servers"));
-        let mut events = vec![cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify())];
+        let mut events = vec![cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.collapsed.retain(|key| !key.starts_with("search:"));
+                cx.notify();
+            }
+        })];
         events.push(cx.subscribe_in(
             &theme_select,
             window,
@@ -256,6 +262,8 @@ impl Brewhale {
             busy: None,
             pending_selection: None,
             search,
+            search_open: false,
+            auto_dialog: None,
             collapsed: HashSet::new(),
             routing_action: None,
             latency: HashMap::new(),
@@ -405,7 +413,17 @@ impl Brewhale {
                     // in the same frame. A late reply cannot undo Disconnect.
                     self.busy = None;
                     self.pending_selection = None;
-                    self.error = result.err();
+                    if let Some(dialog) = &mut self.auto_dialog {
+                        match result {
+                            Ok(_) => {
+                                self.auto_dialog = None;
+                                window.focus(&self.focus, cx);
+                            }
+                            Err(error) => dialog.error = Some(error),
+                        }
+                    } else {
+                        self.error = result.err();
+                    }
                     self.apply_snapshot(snapshot, window, cx);
                 }
                 Reply::Complete(result, close_editor) => {
@@ -575,6 +593,9 @@ impl Brewhale {
                 ),
                 Work::Tunnel(action) => connection_reply(backend.tunnel(&action)),
                 Work::Select(id) => connection_reply(backend.run(&["use".into(), id], None)),
+                Work::AutoSettings(input) => {
+                    connection_reply(backend.run(&["auto-select".into()], Some(input)))
+                }
                 Work::Edit(key) => {
                     let result = backend
                         .subscription_details(&key)
@@ -596,55 +617,6 @@ impl Brewhale {
     }
     fn command(&mut self, label: &str, args: Vec<String>, cx: &mut Context<Self>) {
         self.work(label, Work::Command(args, None), false, cx);
-    }
-    fn ping(&mut self, sub: Option<String>, server: Option<String>, cx: &mut Context<Self>) {
-        if self.busy.is_some() || self.ping_cancel.is_some() {
-            return;
-        }
-        let Some(snapshot) = &self.snapshot else {
-            return;
-        };
-        let nodes = if let Some(key) = sub.as_deref() {
-            snapshot
-                .subscriptions
-                .iter()
-                .find(|item| item.command_name() == key)
-                .map(|item| &item.nodes)
-                .unwrap_or(&snapshot.nodes)
-        } else {
-            &snapshot.nodes
-        };
-        self.pending_ping = nodes
-            .iter()
-            .filter(|n| server.as_ref().is_none_or(|id| &n.id == id))
-            .map(|n| n.id.clone())
-            .collect();
-        for id in &self.pending_ping {
-            self.latency.remove(id);
-        }
-        self.ping_generation += 1;
-        let generation = self.ping_generation;
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.ping_cancel = Some(cancel.clone());
-        let backend = self.backend.clone();
-        let tx = self.sender.clone();
-        std::thread::spawn(move || {
-            let result = backend
-                .ping(sub.as_deref(), server.as_deref(), &cancel, |value| {
-                    let _ = tx.send(Reply::Ping(generation, value));
-                })
-                .map_err(|e| e.to_string());
-            let _ = tx.send(Reply::PingDone(generation, result));
-        });
-        cx.notify();
-    }
-    fn stop_ping(&mut self, cx: &mut Context<Self>) {
-        if let Some(cancel) = self.ping_cancel.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        self.ping_generation += 1;
-        self.pending_ping.clear();
-        cx.notify();
     }
     fn open_editor(&mut self, kind: EditorKind, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.is_some() {
@@ -706,94 +678,13 @@ impl Brewhale {
                 cx.listener(move |this, _, _, cx| this.work("Updating…", work.clone(), false, cx)),
             )
     }
-    fn select_server(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.busy.is_some() || self.pending_selection.is_some() {
-            return;
-        }
-        let Some(snapshot) = &self.snapshot else {
-            return;
-        };
-        if (snapshot.selected == id && snapshot.displayed_selection() == id)
-            || snapshot.tun.state == "starting"
-            || self.status_error.is_some()
-            || (id != "auto" && !snapshot.nodes.iter().any(|node| node.id == id))
-        {
-            return;
-        }
-        if snapshot.tun.active() && snapshot.tun.switch_update_required {
-            self.show_helper_update(cx);
-            return;
-        }
-        self.work("Selecting server…", Work::Select(id.into()), false, cx);
-    }
     fn show_helper_update(&mut self, cx: &mut Context<Self>) {
         self.details = Some((
             "Update system helper",
-            "Disconnect the VPN, then click Update helper to enable live server switching.".into(),
+            "Click Update helper in the status bar while disconnected to enable all server selection options.".into(),
         ));
         self.focus_modal = true;
         cx.notify();
-    }
-    fn subscription_menu(&self, key: String, name: String, cx: &mut Context<Self>) -> AnyElement {
-        let view = cx.entity().downgrade();
-        let info_view = view.clone();
-        let info_key = key.clone();
-        let mut menu = ActionMenu::new(
-            SharedString::from(format!("subscription-menu-{key}")),
-            "Manage subscription",
-        )
-        .trigger_label("Manage")
-        .disabled(self.busy.is_some())
-        .item(
-            ActionItem::new("Subscription details").on_click(move |_, cx| {
-                let _ = info_view.update(cx, |this, cx| {
-                    this.subscription_details = Some(info_key.clone());
-                    this.focus_modal = true;
-                    cx.notify();
-                });
-            }),
-        );
-        let display_view = view.clone();
-        menu = menu
-            .item(ActionItem::new("Display options…").on_click(move |_, cx| {
-                let _ = display_view.update(cx, |this, cx| {
-                    this.display_options_open = true;
-                    this.display_save_error = None;
-                    this.focus_modal = true;
-                    cx.notify();
-                });
-            }))
-            .separator();
-        for (label, work) in [
-            ("Edit subscription", Work::Edit(key.clone())),
-            ("Copy subscription link", Work::Copy(key.clone())),
-        ] {
-            let view = view.clone();
-            menu = menu.item(ActionItem::new(label).on_click(move |_, cx| {
-                let _ = view.update(cx, |this, cx| {
-                    this.work("Loading…", work.clone(), false, cx)
-                });
-            }));
-        }
-        menu.separator()
-            .item(
-                ActionItem::new("Remove subscription")
-                    .danger()
-                    .on_click(move |_, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.confirm(
-                                "Remove subscription".into(),
-                                format!("Remove {name} and its servers?"),
-                                Work::Command(
-                                    vec!["sub".into(), "remove".into(), "--".into(), key.clone()],
-                                    None,
-                                ),
-                                cx,
-                            );
-                        });
-                    }),
-            )
-            .into_any_element()
     }
     fn status_bar(&self, cx: &mut Context<Self>) -> Div {
         let colors = palette(cx);
@@ -801,8 +692,9 @@ impl Brewhale {
         let tun = snapshot.map(|s| &s.tun);
         let error = self.error.as_ref().or(self.status_error.as_ref());
         let connected = tun.is_some_and(|t| t.state == "on") && self.status_error.is_none();
-        let helper_update =
-            tun.is_some_and(|t| t.helper_update_required || t.switch_update_required);
+        let helper_update = tun.is_some_and(|t| {
+            t.helper_update_required || t.switch_update_required || t.auto_update_required
+        });
         let mut bar = row()
             .absolute()
             .inset_0()
@@ -913,430 +805,54 @@ impl Brewhale {
         div().relative().flex_1().min_w_0().h(px(32.)).child(bar)
     }
 
-    fn servers(&self, s: &Snapshot, cx: &mut Context<Self>) -> AnyElement {
-        let can_disconnect = s.tun.can_disconnect();
-        let stopping = s.tun.connection_state.as_deref() == Some("stopping");
-        let colors = palette(cx);
-        let choice = s.displayed_selection();
-        let selection_disabled =
-            self.busy.is_some() || s.tun.state == "starting" || self.status_error.is_some();
-        let disable_connection = stopping
-            || (self.busy.is_some() && !(can_disconnect && self.pending_selection.is_some()))
-            || (!can_disconnect
-                && (s.nodes.is_empty()
-                    || self.status_error.is_some()
-                    || s.tun.helper_update_required));
-        let status = row()
-            .flex_shrink_0().gap(px(16.)).h(px(66.)).pb_4().border_b_1().border_color(colors.border_variant)
-            .child(div().flex_1().min_w_0().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD)
-                .truncate().child(s.server_name.clone()))
-            .child(row().flex_shrink_0().gap(px(12.))
-                .child(control("select-auto", cx)
-                    .label(if choice == "auto" { "Auto selected" } else { "Auto select" })
-                    .selected_style(choice == "auto", cx)
-                    .w(px(136.))
-                    .tooltip("Selects automatic mode. When connected, checks latency in the background.")
-                    .disabled_style(selection_disabled || s.nodes.is_empty(), cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.select_server("auto", cx))))
-                .child(control("connect", cx)
-                    .label(if can_disconnect { "Disconnect" } else { "Connect" })
-                    .w(px(160.)).h(px(48.))
-                    .map(|b| theme::primary_button(b, cx))
-                    .disabled_style(disable_connection, cx)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let action = if can_disconnect { "down" } else { "up" };
-                        this.work("Updating…", Work::Tunnel(action.into()), false, cx);
-                    }))));
-        let query = self.search.read(cx).value().to_lowercase();
-        let mut list = column()
-            .gap_4()
-            .id("server-list")
+    fn group_toggle(
+        &self,
+        key: String,
+        title: String,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        control(SharedString::from(format!("toggle-{key}")), cx)
+            .accessibility_label(format!(
+                "{} {title}",
+                if expanded { "Collapse" } else { "Expand" }
+            ))
             .flex_1()
-            .min_h_0()
-            .pr(px(SCROLL_GUTTER))
-            .overflow_y_scrollbar();
-        for sub in &s.subscriptions {
-            let matching: Vec<_> = sub
-                .nodes
-                .iter()
-                .filter(|n| {
-                    query.is_empty()
-                        || sub.name.to_lowercase().contains(&query)
-                        || n.name.to_lowercase().contains(&query)
-                })
-                .collect();
-            if !query.is_empty() && matching.is_empty() {
-                continue;
-            }
-            let key = sub.command_name().to_owned();
-            let expanded = !self.collapsed.contains(&key) || !query.is_empty();
-            let collapse_key = key.clone();
-            let ping_key = key.clone();
-            let header = row()
-                .px(px(SERVER_PADDING))
-                .py_2()
-                .gap(px(SERVER_GAP))
-                .bg(palette(cx).panel)
-                .child(
-                    control(SharedString::from(format!("collapse-{key}")), cx)
-                        .w(px(40.))
-                        .icon(if expanded {
+            .min_w_0()
+            .h(px(44.))
+            .px_2()
+            .justify_start()
+            .child(
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .gap_3()
+                    .child(
+                        Icon::new(if expanded {
                             UiIcon::ChevronDown
                         } else {
                             UiIcon::ChevronRight
                         })
-                        .tooltip(if expanded {
-                            "Collapse subscription"
-                        } else {
-                            "Expand subscription"
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.collapsed.remove(&collapse_key) {
-                                this.collapsed.insert(collapse_key.clone());
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    column()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .child(
-                            div()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(sub.name.clone()),
-                        )
-                        .when(
-                            self.copied.as_ref().is_some_and(|(n, _)| n == &sub.name),
-                            |d| {
-                                d.child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .text_color(muted(cx))
-                                        .child("Link copied"),
-                                )
-                            },
-                        ),
-                )
-                .child(self.subscription_menu(key.clone(), sub.name.clone(), cx))
-                .child(self.button(
-                    SharedString::from(format!("update-sub-{key}")),
-                    "Update",
-                    Work::Command(
-                        vec!["sub".into(), "update".into(), "--".into(), key.clone()],
-                        None,
-                    ),
-                    cx,
-                ))
-                .child(
-                    control(SharedString::from(format!("ping-sub-{key}")), cx)
-                        .label("Ping")
-                        .accessibility_label(format!("Ping subscription {}", sub.name))
-                        .tooltip("Check latency for every server in this subscription")
-                        .w(px(PING_WIDTH))
-                        .disabled_style(
-                            self.busy.is_some()
-                                || self.ping_cancel.is_some()
-                                || sub.nodes.is_empty(),
-                            cx,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.ping(Some(ping_key.clone()), None, cx)
-                        })),
-                );
-            let mut group = card(cx)
-                .id(SharedString::from(format!("subscription-{key}")))
-                .flex_shrink_0()
-                .p_0()
-                .gap_0()
-                .overflow_hidden()
-                .child(header);
-            let visible: Vec<_> = Field::ALL
-                .iter()
-                .copied()
-                .filter(|field| self.subscription_display.enabled(*field))
-                .filter_map(|field| {
-                    subscription_info::value(field, sub).map(|value| (field, value))
-                })
-                .collect();
-            if !visible.is_empty() {
-                let mut information = row()
-                    .flex_wrap()
-                    .gap_x(px(20.))
-                    .gap_y(px(6.))
-                    .px(px(20.))
-                    .pb(px(14.))
-                    .text_size(px(14.))
-                    .text_color(muted(cx));
-                for (field, value) in visible {
-                    let value = if field == Field::Updated {
-                        updated_label(sub.updated)
-                    } else {
-                        value
-                    };
-                    let preview: String = value.chars().take(180).collect();
-                    let preview = if preview.len() < value.len() {
-                        format!("{preview}…")
-                    } else {
-                        preview
-                    };
-                    information = information.child(
-                        div()
-                            .max_w_full()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(format!("{}: {}", field.label(), preview)),
-                    );
-                }
-                group = group.child(information);
-            }
-            if expanded {
-                group = group.child(
-                    row()
-                        .px(px(SERVER_PADDING))
-                        .py_2()
-                        .gap(px(SERVER_GAP))
-                        .border_t_1()
-                        .border_color(border(cx))
-                        .text_size(px(13.))
-                        .text_color(colors.muted)
-                        .child(div().flex_1().min_w_0().child("Server"))
-                        .child(server_field("Protocol", PROTOCOL_WIDTH))
-                        .child(server_field("Transport", TRANSPORT_WIDTH))
-                        .child(server_field("Security", SECURITY_WIDTH))
-                        .child(server_field("Latency", PING_WIDTH).text_center()),
-                );
-                for node in matching {
-                    let id = node.id.clone();
-                    let selected = choice == id;
-                    let secondary = if selection_disabled {
-                        colors.disabled
-                    } else if selected {
-                        colors.selected_text()
-                    } else {
-                        colors.muted
-                    };
-                    let ping_id = id.clone();
-                    let ping_key = key.clone();
-                    let protocol = match node.protocol.as_str() {
-                        "shadowsocks" => "Shadowsocks".into(),
-                        "" => "Unknown".into(),
-                        other => other.to_ascii_uppercase(),
-                    };
-                    let transport = if node.transport.is_empty() {
-                        "Unknown"
-                    } else {
-                        &node.transport
-                    };
-                    let security = if node.security.is_empty() {
-                        "Unknown"
-                    } else {
-                        &node.security
-                    };
-                    let description =
-                        format!("{} · {protocol} · {transport} · {security}", node.name);
-                    let (ping_label, ping_tooltip) = match self.latency.get(&id) {
-                        Some(result) => match &result.error {
-                            Some(error) => (
-                                "Failed".into(),
-                                format!("{error}\nClick to check latency again"),
-                            ),
-                            None => (
-                                format!("{} ms", result.milliseconds),
-                                "Click to check latency again".into(),
-                            ),
-                        },
-                        None if self.pending_ping.contains(&id) => {
-                            ("Testing…".into(), "Checking server latency".into())
-                        }
-                        None => ("Ping".into(), "Check server latency".into()),
-                    };
-                    group = group.child(
-                        div()
-                            .relative()
-                            .h(px(64.))
-                            .flex_shrink_0()
-                            .border_t_1()
-                            .border_color(border(cx))
-                            .child(
-                                control(SharedString::from(format!("server-{key}-{id}")), cx)
-                                    .accessibility_label(format!(
-                                        "{}{}",
-                                        description,
-                                        if selected {
-                                            ", selected"
-                                        } else {
-                                            ", select server"
-                                        }
-                                    ))
-                                    .tooltip(description)
-                                    .w_full()
-                                    .h_full()
-                                    .min_w_0()
-                                    .rounded(px(0.))
-                                    .border_0()
-                                    .pl(px(SERVER_PADDING))
-                                    .pr(px(SERVER_PADDING + PING_WIDTH + SERVER_GAP))
-                                    .custom(
-                                        ButtonCustomVariant::new(cx)
-                                            .foreground(colors.text)
-                                            .hover(colors.hover)
-                                            .hover_foreground(colors.text)
-                                            .active(colors.hover),
-                                    )
-                                    .selected_style(selected, cx)
-                                    .disabled_style(selection_disabled, cx)
-                                    .child(
-                                        row()
-                                            .w_full()
-                                            .min_w_0()
-                                            .gap(px(SERVER_GAP))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .overflow_hidden()
-                                                    .text_ellipsis()
-                                                    .child(node.name.clone()),
-                                            )
-                                            .child(
-                                                server_field(protocol, PROTOCOL_WIDTH)
-                                                    .text_size(px(14.))
-                                                    .text_color(secondary),
-                                            )
-                                            .child(
-                                                server_field(transport.to_owned(), TRANSPORT_WIDTH)
-                                                    .text_size(px(14.))
-                                                    .text_color(secondary),
-                                            )
-                                            .child(
-                                                server_field(security.to_owned(), SECURITY_WIDTH)
-                                                    .text_size(px(14.))
-                                                    .text_color(secondary),
-                                            ),
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_server(&id, cx)
-                                    })),
-                            )
-                            .child(
-                                // A sibling, never a button inside the selection
-                                // button: even a disabled Ping cannot select a row.
-                                control(SharedString::from(format!("ping-{key}-{}", node.id)), cx)
-                                    .absolute()
-                                    .right(px(SERVER_PADDING))
-                                    .top(px(11.))
-                                    .label(ping_label.clone())
-                                    .accessibility_label(format!(
-                                        "Ping {}: {ping_label}",
-                                        node.name
-                                    ))
-                                    .tooltip(ping_tooltip)
-                                    .w(px(PING_WIDTH))
-                                    .custom(
-                                        ButtonCustomVariant::new(cx)
-                                            .foreground(if selected {
-                                                colors.selected_text()
-                                            } else {
-                                                colors.text
-                                            })
-                                            .hover_foreground(colors.hover_text())
-                                            .hover(colors.button_hover)
-                                            .active(colors.hover),
-                                    )
-                                    .map(|button| {
-                                        theme::focus_button(
-                                            button,
-                                            if selected {
-                                                colors.selected_text()
-                                            } else {
-                                                colors.text
-                                            },
-                                        )
-                                    })
-                                    .disabled_style(
-                                        self.busy.is_some() || self.ping_cancel.is_some(),
-                                        cx,
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.ping(Some(ping_key.clone()), Some(ping_id.clone()), cx)
-                                    })),
-                            ),
-                    );
-                }
-            }
-            list = list.child(group);
-        }
-        if s.subscriptions.is_empty() {
-            list = list.child(
-                div()
-                    .py_8()
-                    .text_color(muted(cx))
-                    .child("Add a subscription to see your servers."),
-            );
-        }
-        let toolbar = row()
-            .gap(px(16.))
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&self.search)
-                        .large()
-                        .min_h(px(42.))
-                        .text_size(px(16.)),
-                ),
-            )
-            .child(
-                row()
-                    .flex_shrink_0()
-                    .gap(px(12.))
-                    .child(
-                        control("ping-all", cx)
-                            .w(px(136.))
-                            .label(if self.ping_cancel.is_some() {
-                                "Stop"
-                            } else {
-                                "Ping all"
-                            })
-                            .disabled_style(
-                                self.ping_cancel.is_none()
-                                    && (self.busy.is_some() || s.nodes.is_empty()),
-                                cx,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.ping_cancel.is_some() {
-                                    this.stop_ping(cx)
-                                } else {
-                                    this.ping(None, None, cx)
-                                }
-                            })),
+                        .size(px(18.))
+                        .text_color(muted(cx)),
                     )
                     .child(
-                        control("add-sub", cx)
-                            .label("Add subscription")
-                            .w(px(160.))
-                            .disabled_style(self.busy.is_some(), cx)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_editor(EditorKind::SubscriptionAdd, window, cx)
-                            })),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
                     ),
-            );
-        column()
-            .gap_4()
-            .size_full()
-            .child(
-                card(cx)
-                    .mr(px(SCROLL_GUTTER))
-                    .gap_4()
-                    .child(status)
-                    .child(toolbar),
             )
-            .child(list)
-            .into_any_element()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.collapsed.remove(&key) {
+                    this.collapsed.insert(key.clone());
+                }
+                cx.notify();
+            }))
     }
+
     fn presets(&self, s: &Snapshot, cx: &mut Context<Self>) -> AnyElement {
         let mut list = column()
             .gap_3()
@@ -1666,14 +1182,6 @@ fn control(id: impl Into<ElementId>, cx: &App) -> Button {
         .rounded(px(CONTROL_RADIUS))
         .map(|b| theme::quiet_button(b, cx))
 }
-fn server_field(value: impl Into<SharedString>, width: f32) -> Div {
-    div()
-        .w(px(width))
-        .flex_shrink_0()
-        .overflow_hidden()
-        .text_ellipsis()
-        .child(value.into())
-}
 fn updated_label(timestamp: f64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1783,6 +1291,7 @@ impl Render for Brewhale {
             .pr(px(24. - SCROLL_GUTTER))
             .child(div().flex_1().min_h_0().child(content));
         let modal_open = self.editor.is_some()
+            || self.auto_dialog.is_some()
             || self.confirmation.is_some()
             || self.details.is_some()
             || self.subscription_details.is_some()
@@ -1793,13 +1302,26 @@ impl Render for Brewhale {
             .id("brewhale-root")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Refresh, _, _| this.refresh()))
+            .on_action(cx.listener(move |this, _: &FindServer, window, cx| {
+                if !modal_open {
+                    this.page = Page::Servers;
+                    this.set_search(true, window, cx);
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &CloseSearch, window, cx| this.set_search(false, window, cx)),
+            )
             .on_action(cx.listener(|_, _: &MinimizeWindow, window, _| {
                 window.minimize_window();
             }))
             .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 // Preserve an unfinished editor rather than discarding its input.
-                if this.editor.is_some() || this.pending_editor.is_some() || this.busy.is_some() {
+                if this.editor.is_some()
+                    || this.pending_editor.is_some()
+                    || this.busy.is_some()
+                    || this.auto_dialog.is_some()
+                {
                     return;
                 }
                 this.confirmation = None;
@@ -1945,6 +1467,20 @@ impl Render for Brewhale {
                     ),
             );
         }
+        if let (Some(draft), Some(s)) = (&self.auto_dialog, &self.snapshot) {
+            root = root.child(
+                self.overlay(cx)
+                    .id("auto-settings-overlay")
+                    .key_context("BrewhaleModal")
+                    .track_focus(&self.modal_focus)
+                    .focus_trap("auto-settings-trap", &self.modal_focus)
+                    .child(
+                        div()
+                            .occlude()
+                            .child(self.auto_settings(draft, s, window, cx)),
+                    ),
+            );
+        }
         if self.display_options_open {
             root = root.child(
                 self.overlay(cx)
@@ -1972,7 +1508,9 @@ impl Brewhale {
             return;
         }
         // Close only the uppermost layer; display options may sit over subscription details.
-        if self.display_options_open {
+        if self.auto_dialog.is_some() {
+            self.auto_dialog = None;
+        } else if self.display_options_open {
             self.display_options_open = false;
         } else if self.subscription_details.is_some() {
             self.subscription_details = None;
@@ -2070,6 +1608,8 @@ pub fn run() {
             KeyBinding::new("cmd-alt-h", HideOthers, None),
             KeyBinding::new("cmd-m", MinimizeWindow, None),
             KeyBinding::new("cmd-r", Refresh, None),
+            KeyBinding::new("cmd-f", FindServer, None),
+            KeyBinding::new("escape", CloseSearch, Some("ServerSearch")),
             KeyBinding::new("cmd-w", CloseWindow, None),
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("escape", DismissOverlay, Some("BrewhaleModal")),
@@ -2095,6 +1635,8 @@ pub fn run() {
                 disabled: false,
             },
             Menu::new("Edit").items([
+                MenuItem::action("Find server…", FindServer),
+                MenuItem::separator(),
                 MenuItem::action("Undo", gpui_kit::component::input::Undo),
                 MenuItem::action("Redo", gpui_kit::component::input::Redo),
                 MenuItem::separator(),

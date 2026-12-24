@@ -75,6 +75,8 @@ pub struct Connection {
     pub helper_update_required: bool,
     #[serde(default)]
     pub switch_update_required: bool,
+    #[serde(default)]
+    pub auto_update_required: bool,
 }
 
 impl Connection {
@@ -115,6 +117,8 @@ pub struct Snapshot {
     pub version: String,
     pub home: String,
     pub selected: String,
+    #[serde(default, rename = "autoSelect")]
+    pub auto_select: brewhale::model::AutoSelect,
     #[serde(rename = "serverName")]
     pub server_name: String,
     #[serde(rename = "defaultRoute")]

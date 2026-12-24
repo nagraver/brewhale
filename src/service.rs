@@ -23,6 +23,8 @@ const SERVICE_ROOT: &str = "/Library/Application Support/brewhale";
 const LEGACY_SERVICE_ROOT: &str = "/Library/Application Support/vctl";
 const DNS_RECOVERY_VERSION: u64 = 1;
 const LIVE_SWITCH_VERSION: u64 = 1;
+const AUTO_SELECT_VERSION: u64 = 1;
+pub(crate) const AUTO_UPDATE_MESSAGE: &str = "Custom Auto select requires a newer system helper. Use Settings > Install helper while disconnected.";
 const DNS_RECOVERY_PENDING: &str =
     "System DNS recovery is pending; Brewhale will retry automatically";
 const RECOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
@@ -471,8 +473,18 @@ pub fn controller_call(profile: &Path, action: &str) -> Result<Value> {
     if action != "status" {
         let status = exchange(&profile, owner, "status")?;
         validate_start_status(action, &status)?;
+        if matches!(action, "up" | "restart")
+            && auto_update_required(&status)
+            && Store::new(&profile)?.read()?.custom_auto()
+        {
+            bail!(AUTO_UPDATE_MESSAGE);
+        }
     }
     exchange(&profile, owner, action)
+}
+
+fn auto_update_required(status: &Value) -> bool {
+    status["autoSelectVersion"].as_u64().unwrap_or(0) < AUTO_SELECT_VERSION
 }
 
 fn validate_start_status(action: &str, status: &Value) -> Result<()> {
@@ -535,6 +547,7 @@ fn connection_snapshot(value: Value) -> Result<Value> {
     status["helper_update_required"] = json!(update_required);
     status["switch_update_required"] =
         json!(value["liveSwitchVersion"].as_u64().unwrap_or(0) < LIVE_SWITCH_VERSION);
+    status["auto_update_required"] = json!(auto_update_required(&value));
     Ok(status)
 }
 
@@ -1247,6 +1260,7 @@ impl Controller {
             "status" => Ok(json!({
                 "ready": true, "protocol": crate::PROTOCOL_VERSION, "version": crate::VERSION,
                 "dnsRecoveryVersion": DNS_RECOVERY_VERSION, "liveSwitchVersion": LIVE_SWITCH_VERSION,
+                "autoSelectVersion": AUTO_SELECT_VERSION,
                 "tun": self.status()
             })),
             "up" => self.up(ticket),

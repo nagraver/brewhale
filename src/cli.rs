@@ -1,6 +1,6 @@
 use crate::{
     config, latency,
-    model::{State, Subscription},
+    model::{AutoSelect, State, Subscription},
     runtime, service, snapshot, sources,
     store::Store,
 };
@@ -51,6 +51,7 @@ enum HelperCommand {
     Use {
         id: String,
     },
+    AutoSelect,
     Default {
         route: String,
     },
@@ -331,6 +332,10 @@ fn validate_candidate(
     candidate: &State,
 ) -> Result<()> {
     config::validate_state(candidate)?;
+    if candidate.auto_select != before.auto_select || candidate.custom_auto() {
+        let status = service::snapshot(&store.home)?;
+        validate_auto_change(before, candidate, &status)?;
+    }
     if !before.nodes().is_empty()
         && candidate.nodes().is_empty()
         && service::snapshot(&store.home)?["state"].as_str() != Some("off")
@@ -359,6 +364,51 @@ fn validate_candidate(
         2080,
     )
 }
+fn validate_auto_change(before: &State, candidate: &State, status: &Value) -> Result<()> {
+    // A previous helper can start while this change is being validated. It
+    // watches the profile directly and would silently use every server.
+    let uninstalled = status["state"] == "off" && status["installed"] == false;
+    if candidate.custom_auto() && !uninstalled && status["auto_update_required"] != false {
+        bail!(service::AUTO_UPDATE_MESSAGE);
+    }
+    if status["state"] == "off" {
+        return Ok(());
+    }
+    if candidate.auto_select != before.auto_select
+        && (status["state"] != "on"
+            || before.selected == "auto"
+            || status["applied_selected"]
+                .as_str()
+                .is_none_or(|id| id == "auto"))
+    {
+        bail!("Choose a manual server or disconnect before changing Auto select settings.");
+    }
+    Ok(())
+}
+
+fn read_auto_select(input: impl Read, state: &State) -> Result<AutoSelect> {
+    // Up to 20,000 compact 16-character IDs plus JSON framing.
+    const LIMIT: u64 = 512 * 1024;
+    let mut bytes = Vec::new();
+    input.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        bail!("Auto select settings are too large");
+    }
+    let settings: AutoSelect = serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow::anyhow!("Invalid Auto select settings"))?;
+    if let Some(ids) = &settings.servers {
+        let available: std::collections::HashSet<_> = state
+            .subscriptions
+            .values()
+            .flat_map(|sub| sub.nodes.iter().map(|node| node.id.as_str()))
+            .collect();
+        if ids.iter().any(|id| !available.contains(id.as_str())) {
+            bail!("A server is no longer available. Refresh Auto select and try again.");
+        }
+    }
+    Ok(settings)
+}
+
 fn commit(store: &Store, core: Option<&Path>, before: State, candidate: State) -> Result<()> {
     save_candidate(store, core, before, candidate)?;
     println!("Saved. The running service applies changes automatically.");
@@ -680,6 +730,9 @@ fn run_operation(store: &Store, core: Option<&Path>, command: HelperCommand) -> 
             );
         }
         HelperCommand::Use { id } => return select_server(store, core, before, id),
+        HelperCommand::AutoSelect => {
+            candidate.auto_select = read_auto_select(io::stdin().lock(), &before)?;
+        }
         HelperCommand::Default { route } => {
             if !matches!(route.as_str(), "proxy" | "direct") {
                 bail!("Choose proxy or direct");

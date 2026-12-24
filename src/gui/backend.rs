@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
 const ERROR_LIMIT: usize = 64 * 1024;
-const INPUT_LIMIT: usize = 32 * 1024;
+// Large allow-lists can contain thousands of stable server IDs.
+const INPUT_LIMIT: usize = 512 * 1024;
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Clone)]
@@ -311,7 +312,7 @@ fn capture(
 ) -> Result<Reply> {
     ensure!(
         input.is_none_or(|value| value.len() <= INPUT_LIMIT),
-        "The subscription details are too long"
+        "The request is too large"
     );
     if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
         bail!("Cancelled");

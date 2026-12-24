@@ -387,18 +387,27 @@ impl Render for SelectState<Vec<SharedString>> {
             Button::new("action-menu-trigger")
                 .map(|button| {
                     if let Some(label) = &self.options.action_label {
-                        button.label(label.clone())
+                        button.w(px(122.)).child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(label.clone())
+                                .child(Icon::new(IconName::ChevronDown).size(px(16.))),
+                        )
                     } else {
                         button.icon(IconName::Ellipsis).w(px(40.))
                     }
                 })
                 .accessibility_label(self.options.label.clone())
-                .tooltip(self.options.label.clone())
                 .large()
                 .h(px(40.))
                 .text_size(px(16.))
                 .rounded(px(CONTROL_RADIUS))
                 .map(|b| theme::quiet_button(b, cx))
+                .when(self.options.action_label.is_some(), |b| {
+                    b.bg(colors.element).border_1().border_color(colors.border)
+                })
                 .selected_style(self.open, cx)
                 .disabled_style(disabled, cx)
                 .track_focus(&self.focus)

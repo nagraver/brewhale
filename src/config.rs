@@ -3,7 +3,7 @@ use crate::model::{Node, Rule, State};
 use crate::profiles::validate_outbound;
 use anyhow::{Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use url::{Host, Url};
@@ -157,6 +157,13 @@ fn digest_ok(value: &str) -> bool {
             .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
 }
 
+fn node_id_ok(id: &str) -> bool {
+    id.len() == 16
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
+}
+
 /// This runs again in the privileged supervisor; user-owned state is never trusted.
 pub fn validate_state(state: &State) -> Result<()> {
     ensure!(state.version == 1, "unsupported profile version");
@@ -186,6 +193,19 @@ pub fn validate_state(state: &State) -> Result<()> {
             && !state.selected.chars().any(char::is_control),
         "invalid selected server"
     );
+    ensure!(
+        matches!(state.auto_select.interval, 30 | 60 | 180 | 300),
+        "Auto select checks must run every 30, 60, 180 or 300 seconds"
+    );
+    if let Some(ids) = &state.auto_select.servers {
+        let mut seen = HashSet::new();
+        ensure!(
+            !ids.is_empty()
+                && ids.len() <= 20_000
+                && ids.iter().all(|id| node_id_ok(id) && seen.insert(id)),
+            "Choose at least one valid server for Auto select, without duplicates"
+        );
+    }
     https_url(&state.test_url)?;
     for (key, value) in &state.dns {
         match key.as_str() {
@@ -222,14 +242,7 @@ pub fn validate_state(state: &State) -> Result<()> {
         .values()
         .flat_map(|subscription| &subscription.nodes)
     {
-        ensure!(
-            node.id.len() == 16
-                && node
-                    .id
-                    .bytes()
-                    .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f')),
-            "invalid stored node ID"
-        );
+        ensure!(node_id_ok(&node.id), "invalid stored node ID");
         validate_outbound(&node.outbound)?;
         if let Some(previous) = identities.insert(&node.id, &node.outbound) {
             ensure!(
@@ -237,6 +250,17 @@ pub fn validate_state(state: &State) -> Result<()> {
                 "conflicting stored node identities"
             );
         }
+    }
+    // Keep vanished IDs for a future refresh, but never turn an empty
+    // intersection into an unrestricted pool during an update or startup.
+    if state.selected == "auto"
+        && !identities.is_empty()
+        && let Some(ids) = &state.auto_select.servers
+    {
+        ensure!(
+            ids.iter().any(|id| identities.contains_key(id)),
+            "None of the Auto select servers are available. Choose different servers in Auto select settings."
+        );
     }
     Ok(())
 }
@@ -339,7 +363,10 @@ pub fn generate(state: &State, mode: &str, port: u16) -> Result<Value> {
         "invalid mode or port"
     );
     validate_state(state)?;
-    let nodes = state.nodes();
+    let mut nodes = state.nodes();
+    if state.selected == "auto" {
+        nodes.retain(state.candidate_filter());
+    }
     ensure!(!nodes.is_empty(), "add a subscription first");
     ensure!(
         state.selected == "auto" || nodes.iter().any(|node| node.id == state.selected),
@@ -436,7 +463,12 @@ pub fn generate(state: &State, mode: &str, port: u16) -> Result<Value> {
     });
     if state.selected == "auto" {
         config["routing"]["balancers"] = json!([{"tag":"auto","selector":tags,"fallbackTag":tags[0],"strategy":{"type":"leastPing"}}]);
-        config["observatory"] = json!({"subjectSelector":tags,"probeURL":state.test_url,"probeInterval":"1m","enableConcurrency":true});
+        config["observatory"] = json!({
+            "subjectSelector":tags,
+            "probeURL":state.test_url,
+            "probeInterval":format!("{}s", state.auto_select.interval),
+            "enableConcurrency":true
+        });
     }
     Ok(config)
 }

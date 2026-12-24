@@ -98,6 +98,25 @@ pub struct Asset {
     pub extra: Map<String, Value>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AutoSelect {
+    /// Only an explicit null includes future subscription nodes. A missing
+    /// field, an empty list or stale IDs must never widen a restricted pool.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub servers: Option<Vec<String>>,
+    pub interval: u64,
+}
+
+impl Default for AutoSelect {
+    fn default() -> Self {
+        Self {
+            servers: None,
+            interval: 60,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct State {
@@ -105,6 +124,7 @@ pub struct State {
     pub subscriptions: IndexMap<String, Subscription>,
     pub rules: Vec<Rule>,
     pub selected: String,
+    pub auto_select: AutoSelect,
     /// Distinguishes two explicit attempts to switch to the same server.
     pub selection_revision: u64,
     #[serde(rename = "default")]
@@ -124,6 +144,7 @@ impl Default for State {
             subscriptions: IndexMap::new(),
             rules: Vec::new(),
             selected: "auto".into(),
+            auto_select: AutoSelect::default(),
             selection_revision: 0,
             default_route: "proxy".into(),
             test_url: "https://www.gstatic.com/generate_204".into(),
@@ -136,6 +157,29 @@ impl Default for State {
 }
 
 impl State {
+    pub(crate) fn custom_auto(&self) -> bool {
+        self.selected == "auto" && self.auto_select != AutoSelect::default()
+    }
+
+    /// Use the same candidate set before hostname resolution and for Xray.
+    /// Manual selection is independent of the automatic allow-list.
+    pub(crate) fn candidate_filter(&self) -> impl Fn(&Node) -> bool {
+        let allowed = self
+            .auto_select
+            .servers
+            .as_ref()
+            .map(|ids| ids.iter().map(String::as_str).collect::<HashSet<_>>());
+        move |node| {
+            if self.selected == "auto" {
+                allowed
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(node.id.as_str()))
+            } else {
+                node.id == self.selected
+            }
+        }
+    }
+
     pub fn nodes(&self) -> Vec<Node> {
         let mut seen = HashSet::new();
         self.subscriptions

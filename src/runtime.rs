@@ -941,15 +941,9 @@ fn resolve_candidate_with(
 ) -> Result<State> {
     let started = now();
     let mut candidate = state.clone();
-    if candidate.selected != "auto" {
-        // Every proxy routing rule targets this one node in manual mode; the
-        // compiler creates an observatory only for auto. Keep unrelated DNS
-        // failures off the connection path without changing the saved profile.
-        for subscription in candidate.subscriptions.values_mut() {
-            subscription
-                .nodes
-                .retain(|node| node.id == candidate.selected);
-        }
+    let eligible = state.candidate_filter();
+    for subscription in candidate.subscriptions.values_mut() {
+        subscription.nodes.retain(&eligible);
     }
     let mut hosts = Vec::new();
     let mut indices = std::collections::HashMap::new();
@@ -1157,6 +1151,9 @@ fn fingerprint(state: &State) -> Result<Vec<u8>> {
     let mut state = state.clone();
     // A new request for the already active server only needs acknowledgement.
     state.selection_revision = 0;
+    if state.selected != "auto" {
+        state.auto_select = Default::default();
+    }
     state.extra.clear();
     for subscription in state.subscriptions.values_mut() {
         subscription.updated = 0.0;

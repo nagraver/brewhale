@@ -1,6 +1,10 @@
 use super::*;
 use gpui_kit::component::tooltip::Tooltip;
 
+const MATCH_WIDTH: f32 = 156.;
+const PRIORITY_WIDTH: f32 = 76.;
+const REMOVE_WIDTH: f32 = 96.;
+
 fn route_name(action: &str) -> &str {
     match action {
         "direct" => "Direct",
@@ -23,19 +27,51 @@ fn match_name(kind: &str) -> &str {
     match kind {
         "domain" => "Exact domain",
         "suffix" => "With subdomains",
-        "geosite" => "Domain list",
-        "cidr" => "IP range",
-        "geoip" => "IP list",
+        "geosite" => "GeoSite list",
+        "cidr" => "IP range (CIDR)",
+        "geoip" => "GeoIP list",
         "process" => "Process name",
         "path" => "Application path",
         other => other,
     }
 }
 
+fn rule_row(cx: &App) -> Div {
+    row()
+        .flex_shrink_0()
+        .px(px(20.))
+        .gap_3()
+        .border_t_1()
+        .border_color(border(cx))
+}
+
+fn rule_columns(family: &'static str, cx: &App) -> Div {
+    let value = match family {
+        "Domains" => "Domain or list",
+        "IP addresses" => "Network or list",
+        "Applications" => "Process or path",
+        _ => "Value",
+    };
+    rule_row(cx)
+        .h(px(36.))
+        .text_size(px(13.))
+        .text_color(muted(cx))
+        .child(div().flex_1().min_w_0().child(value))
+        .child(div().w(px(MATCH_WIDTH)).flex_shrink_0().child("Match type"))
+        .child(
+            div()
+                .w(px(PRIORITY_WIDTH))
+                .flex_shrink_0()
+                .text_center()
+                .child("Priority"),
+        )
+        .child(div().w(px(REMOVE_WIDTH)).flex_shrink_0())
+}
+
 impl Brewhale {
     pub(super) fn routing(&self, snapshot: &Snapshot, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
-        let default_selector = div().w(px(240.)).child(
+        let default_selector = div().w(px(240.)).flex_shrink_0().child(
             theme::select_control(&self.default_route_select, cx)
                 .accessibility_label("Unmatched traffic route")
                 .disabled(self.busy.is_some()),
@@ -81,8 +117,8 @@ impl Brewhale {
         }
         let add_route = active.to_owned();
         let toolbar = row()
-            .px(px(16.))
-            .py_3()
+            .mr(px(SCROLL_GUTTER))
+            .flex_shrink_0()
             .gap_3()
             .child(tabs)
             .child(div().flex_1())
@@ -101,11 +137,11 @@ impl Brewhale {
                         );
                     })),
             );
-        let description = match active {
-            "direct" => "Connections that bypass the VPN",
-            "proxy" => "Connections that use the VPN",
-            "block" => "Connections that are blocked",
-            _ => "Connections using this route",
+        let destination = match active {
+            "direct" => "Bypass VPN",
+            "proxy" => "Through VPN",
+            "block" => "Blocked",
+            other => other,
         };
         let rules: Vec<_> = snapshot
             .rules
@@ -117,6 +153,7 @@ impl Brewhale {
             .id(SharedString::from(format!("routing-list-{active}")))
             .flex_1()
             .min_h_0()
+            .gap_4()
             .pr(px(SCROLL_GUTTER))
             .overflow_y_scrollbar();
         // Presentation groups never alter the source order or the global rule priority.
@@ -131,67 +168,42 @@ impl Brewhale {
             }
             let collapse_key = format!("routing-type:{active}:{family}");
             let expanded = !self.collapsed.contains(&collapse_key);
-            list = list.child(
-                control(SharedString::from(format!("collapse-{collapse_key}")), cx)
-                    .accessibility_label(format!(
-                        "{} {family}",
-                        if expanded { "Collapse" } else { "Expand" }
-                    ))
-                    .w_full()
-                    .h(px(44.))
-                    .rounded(px(0.))
-                    .px(px(20.))
-                    .child(
-                        row()
-                            .w_full()
-                            .gap_2()
-                            .child(
-                                Icon::new(if expanded {
-                                    UiIcon::ChevronDown
-                                } else {
-                                    UiIcon::ChevronRight
-                                })
-                                .size(px(14.)),
-                            )
-                            .child(div().font_weight(FontWeight::MEDIUM).child(family))
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .text_color(colors.muted)
-                                    .child(matching.len().to_string()),
-                            ),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.collapsed.remove(&collapse_key) {
-                            this.collapsed.insert(collapse_key.clone());
-                        }
-                        cx.notify();
-                    })),
-            );
+            let count = matching.len();
+            let unit = if count == 1 { "rule" } else { "rules" };
+            let header = row()
+                .h(px(60.))
+                .flex_shrink_0()
+                .px(px(12.))
+                .gap_2()
+                .child(self.group_toggle(collapse_key, family.into(), expanded, cx))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .pr_2()
+                        .text_size(px(14.))
+                        .text_color(colors.muted)
+                        .child(format!("{destination}  ·  {count} {unit}")),
+                );
+            let mut group = card(cx).p_0().gap_0().overflow_hidden().child(header);
             if !expanded {
+                list = list.child(group);
                 continue;
             }
+            group = group.child(rule_columns(family, cx));
             for (index, rule) in matching {
                 let rule = rule.clone();
                 let full_value = rule.value.clone();
                 let message = format!("Remove {} {} → {}?", rule.kind, rule.value, rule.action);
-                list = list.child(
-                    row()
-                        .min_h(px(48.))
-                        .flex_shrink_0()
-                        .px(px(20.))
-                        .py_1()
-                        .gap_3()
-                        .border_t_1()
-                        .border_color(colors.border_variant)
+                group = group.child(
+                    rule_row(cx)
+                        .h(px(56.))
                         .hover(|style| style.bg(colors.hover))
                         .child(
                             div()
                                 .id(("routing-value", index))
                                 .flex_1()
                                 .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
+                                .truncate()
                                 .child(rule.value.clone())
                                 .tooltip(move |window, cx| {
                                     Tooltip::new(full_value.clone()).build(window, cx)
@@ -199,7 +211,7 @@ impl Brewhale {
                         )
                         .child(
                             div()
-                                .w(px(148.))
+                                .w(px(MATCH_WIDTH))
                                 .flex_shrink_0()
                                 .text_size(px(14.))
                                 .text_color(colors.muted)
@@ -207,9 +219,9 @@ impl Brewhale {
                         )
                         .child(
                             div()
-                                .w(px(62.))
+                                .w(px(PRIORITY_WIDTH))
                                 .flex_shrink_0()
-                                .text_right()
+                                .text_center()
                                 .text_size(px(14.))
                                 .text_color(colors.muted)
                                 .child((index + 1).to_string()),
@@ -217,7 +229,7 @@ impl Brewhale {
                         .child(
                             control(("remove-rule", index), cx)
                                 .label("Remove")
-                                .w(px(104.))
+                                .w(px(REMOVE_WIDTH))
                                 .disabled_style(self.busy.is_some(), cx)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.confirm(
@@ -239,11 +251,11 @@ impl Brewhale {
                         ),
                 );
             }
+            list = list.child(group);
         }
         if rules.is_empty() {
             list = list.child(
-                column()
-                    .px(px(20.))
+                card(cx)
                     .py(px(32.))
                     .gap_2()
                     .child(
@@ -255,35 +267,17 @@ impl Brewhale {
                         div()
                             .text_size(px(14.))
                             .text_color(colors.muted)
-                            .child("Add a rule to send matching connections here."),
+                            .child("Choose Add rule to create the first rule for this tab."),
                     ),
             );
         }
-        let columns = row()
-            .px(px(20.))
-            .pr(px(20. + SCROLL_GUTTER))
-            .py_2()
-            .gap_3()
-            .border_y_1()
-            .border_color(colors.border_variant)
-            .text_size(px(13.))
-            .text_color(colors.muted)
-            .child(div().flex_1().min_w_0().child("Value"))
-            .child(div().w(px(148.)).flex_shrink_0().child("Match"))
-            .child(
-                div()
-                    .w(px(62.))
-                    .flex_shrink_0()
-                    .text_right()
-                    .child("Priority"),
-            )
-            .child(div().w(px(104.)).flex_shrink_0());
         column()
             .size_full()
             .gap_4()
             .child(
                 card(cx).mr(px(SCROLL_GUTTER)).py(px(16.)).child(
                     row()
+                        .h(px(50.))
                         .gap_4()
                         .child(
                             column()
@@ -305,35 +299,15 @@ impl Brewhale {
                         .child(default_selector),
                 ),
             )
+            .child(toolbar)
+            .child(list)
             .child(
-                card(cx)
-                    .mr(px(SCROLL_GUTTER))
-                    .p_0()
-                    .gap_0()
-                    .flex_1()
-                    .min_h_0()
-                    .flex_shrink_1()
-                    .overflow_hidden()
-                    .child(toolbar)
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(13.))
+                    .text_color(colors.muted)
                     .child(
-                        div()
-                            .px(px(20.))
-                            .pb_3()
-                            .text_size(px(14.))
-                            .text_color(colors.muted)
-                            .child(description),
-                    )
-                    .child(columns)
-                    .child(list)
-                    .child(
-                        div()
-                            .px(px(20.))
-                            .py_3()
-                            .border_t_1()
-                            .border_color(colors.border_variant)
-                            .text_size(px(13.))
-                            .text_color(colors.muted)
-                            .child("Lower priority numbers are checked first, across all groups."),
+                        "Lower numbers are checked first across all tabs. The first match wins.",
                     ),
             )
             .into_any_element()
