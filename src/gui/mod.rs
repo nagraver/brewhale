@@ -1,7 +1,7 @@
 mod auto_select;
 mod backend;
+mod dialogs;
 mod display_options;
-mod dropdown;
 mod editor;
 mod models;
 mod preferences;
@@ -12,7 +12,7 @@ mod theme;
 
 use backend::Backend;
 use brewhale::model::AutoSelect;
-use dropdown::{SelectEvent, SelectState};
+use dialogs::{Panel, dialog_card, option_button, value_button};
 use editor::{Editor, EditorEvent, EditorKind};
 use gpui_kit::assets::IconName as UiIcon;
 use gpui_kit::base::FocusTrapElement;
@@ -62,7 +62,6 @@ enum Page {
     Servers,
     Routing,
     Presets,
-    Dns,
     Settings,
 }
 impl Page {
@@ -71,7 +70,6 @@ impl Page {
             Self::Servers => "Servers",
             Self::Routing => "Routing",
             Self::Presets => "Presets",
-            Self::Dns => "DNS",
             Self::Settings => "Settings",
         }
     }
@@ -127,9 +125,8 @@ struct Brewhale {
     pending_editor: Option<EditorKind>,
     confirmation: Option<Confirmation>,
     details: Option<(&'static str, String)>,
-    subscription_details: Option<String>,
+    panel: Option<Panel>,
     subscription_display: DisplayPreferences,
-    display_options_open: bool,
     display_save_error: Option<String>,
     sender: mpsc::Sender<Reply>,
     receiver: mpsc::Receiver<Reply>,
@@ -137,9 +134,7 @@ struct Brewhale {
     modal_focus: FocusHandle,
     focus_modal: bool,
     themes: ThemeCatalog,
-    theme_select: Entity<SelectState<Vec<SharedString>>>,
-    default_route_select: Entity<SelectState<Vec<SharedString>>>,
-    _events: Vec<Subscription>,
+    _search_events: Subscription,
     _poll: Task<()>,
 }
 impl Drop for Brewhale {
@@ -161,84 +156,15 @@ impl Brewhale {
             Err(error) => (DisplayPreferences::default(), Some(error)),
         };
         themes.apply(cx);
-        let theme_index = themes
-            .choices
-            .iter()
-            .position(|theme| theme.id == themes.selected)
-            .unwrap_or(0);
-        let theme_names = themes
-            .choices
-            .iter()
-            .map(|theme| SharedString::from(theme.name.clone()))
-            .collect::<Vec<_>>();
-        let theme_select = cx
-            .new(|cx| SelectState::new(theme_names, Some(IndexPath::new(theme_index)), window, cx));
-        let default_route_select = cx.new(|cx| {
-            SelectState::new(
-                vec![
-                    SharedString::from("Through VPN"),
-                    SharedString::from("Direct connection"),
-                ],
-                None,
-                window,
-                cx,
-            )
-        });
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search servers"));
-        let mut events = vec![cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
+        let search_events = cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.collapsed.retain(|key| !key.starts_with("search:"));
                 cx.notify();
             }
-        })];
-        events.push(cx.subscribe_in(
-            &theme_select,
-            window,
-            |this, _, event: &SelectEvent<Vec<SharedString>>, window, cx| {
-                if let SelectEvent::Confirm(Some(name)) = event {
-                    let id = this
-                        .themes
-                        .choices
-                        .iter()
-                        .find(|theme| theme.name == name.as_ref())
-                        .map(|theme| theme.id.clone());
-                    if let Some(id) = id {
-                        if let Err(error) = this.themes.select(&id, cx) {
-                            this.error = Some(error);
-                            this.sync_theme_select(window, cx);
-                        }
-                        cx.notify();
-                    }
-                }
-            },
-        ));
-        events.push(cx.subscribe_in(
-            &default_route_select,
-            window,
-            |this, _, event: &SelectEvent<Vec<SharedString>>, _, cx| {
-                if let SelectEvent::Confirm(Some(label)) = event {
-                    let action = if label.as_ref() == "Through VPN" {
-                        "proxy"
-                    } else {
-                        "direct"
-                    };
-                    if this
-                        .snapshot
-                        .as_ref()
-                        .is_some_and(|s| s.default_route != action)
-                        && this.busy.is_none()
-                    {
-                        this.command(
-                            "Applying default route…",
-                            vec!["default".into(), action.into()],
-                            cx,
-                        );
-                    }
-                }
-            },
-        ));
+        });
         let (sender, receiver) = mpsc::channel();
         let poll = cx.spawn_in(window, async move |view, cx| {
             loop {
@@ -279,9 +205,8 @@ impl Brewhale {
             pending_editor: None,
             confirmation: None,
             details: None,
-            subscription_details: None,
+            panel: None,
             subscription_display,
-            display_options_open: false,
             display_save_error: None,
             sender,
             receiver,
@@ -289,48 +214,11 @@ impl Brewhale {
             modal_focus: cx.focus_handle(),
             focus_modal: false,
             themes,
-            theme_select,
-            default_route_select,
-            _events: events,
+            _search_events: search_events,
             _poll: poll,
         };
         this.refresh();
         this
-    }
-    fn sync_default_route_select(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(snapshot) = &self.snapshot else {
-            return;
-        };
-        let index = usize::from(snapshot.default_route != "proxy");
-        let label = if index == 0 {
-            "Through VPN"
-        } else {
-            "Direct connection"
-        };
-        self.default_route_select.update(cx, |select, cx| {
-            // Compare the committed value, not the keyboard cursor of an open list.
-            if select.selected_value().map(|value| value.as_ref()) != Some(label) {
-                select.set_selected_index(Some(IndexPath::new(index)), window, cx);
-            }
-        });
-    }
-    fn sync_theme_select(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let names = self
-            .themes
-            .choices
-            .iter()
-            .map(|theme| SharedString::from(theme.name.clone()))
-            .collect::<Vec<_>>();
-        let index = self
-            .themes
-            .choices
-            .iter()
-            .position(|theme| theme.id == self.themes.selected)
-            .unwrap_or(0);
-        self.theme_select.update(cx, |select, cx| {
-            select.set_items(names, window, cx);
-            select.set_selected_index(Some(IndexPath::new(index)), window, cx);
-        });
     }
     fn import_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
@@ -344,10 +232,9 @@ impl Brewhale {
                 && let Some(path) = paths.first()
             {
                 let path = path.clone();
-                let _ = this.update_in(cx, |this, window, cx| {
-                    match this.themes.import(&path, cx) {
-                        Ok(()) => this.sync_theme_select(window, cx),
-                        Err(error) => this.error = Some(error),
+                let _ = this.update_in(cx, |this, _, cx| {
+                    if let Err(error) = this.themes.import(&path, cx) {
+                        this.error = Some(error);
                     }
                     cx.notify();
                 });
@@ -370,12 +257,7 @@ impl Brewhale {
             ));
         });
     }
-    fn apply_snapshot(
-        &mut self,
-        result: Result<Box<Snapshot>, String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_snapshot(&mut self, result: Result<Box<Snapshot>, String>) {
         let Ok(value) = result else {
             self.status_error =
                 Some("Status unavailable. Retry to refresh the connection state.".into());
@@ -390,7 +272,6 @@ impl Brewhale {
             self.error = Some(message.into());
         }
         self.snapshot = Some(*value);
-        self.sync_default_route_select(window, cx);
         self.status_error = None;
     }
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -401,7 +282,7 @@ impl Brewhale {
                 Reply::Snapshot(generation, result) => {
                     self.refreshing = false;
                     if generation == self.generation {
-                        self.apply_snapshot(result, window, cx);
+                        self.apply_snapshot(result);
                     } else {
                         self.refresh();
                     }
@@ -424,7 +305,7 @@ impl Brewhale {
                     } else {
                         self.error = result.err();
                     }
-                    self.apply_snapshot(snapshot, window, cx);
+                    self.apply_snapshot(snapshot);
                 }
                 Reply::Complete(result, close_editor) => {
                     self.busy = None;
@@ -448,7 +329,6 @@ impl Brewhale {
                             self.refresh();
                         }
                         Err(error) => {
-                            self.sync_default_route_select(window, cx);
                             if close_editor && let Some(editor) = &self.editor {
                                 editor.update(cx, |editor, cx| {
                                     editor.set_saving(false, cx);
@@ -478,7 +358,10 @@ impl Brewhale {
                             cx.write_to_clipboard(ClipboardItem::new_string(details.url));
                             self.copied = Some((details.name, Instant::now()));
                         }
-                        Err(error) => self.error = Some(error),
+                        Err(error) => {
+                            self.dismiss_overlay(window, cx);
+                            self.error = Some(error);
+                        }
                     }
                 }
                 Reply::Details(result) => {
@@ -687,6 +570,7 @@ impl Brewhale {
         cx.notify();
     }
     fn status_bar(&self, cx: &mut Context<Self>) -> Div {
+        const STATUS_SIZE: f32 = 13.;
         let colors = palette(cx);
         let snapshot = self.snapshot.as_ref();
         let tun = snapshot.map(|s| &s.tun);
@@ -700,7 +584,7 @@ impl Brewhale {
             .inset_0()
             .gap_2()
             .overflow_hidden()
-            .text_size(px(13.))
+            .text_size(px(STATUS_SIZE))
             .text_color(colors.muted);
         let (message, color, dot) = if let Some(busy) = &self.busy {
             let label = match (snapshot, &self.pending_selection) {
@@ -744,9 +628,11 @@ impl Brewhale {
             );
         let action = |id: &'static str, label: &'static str| {
             control(id, cx)
-                .label(label)
+                .small()
+                .accessibility_label(label)
+                .child(div().text_size(px(STATUS_SIZE)).child(label))
                 .h(px(26.))
-                .text_size(px(13.))
+                .px_2()
                 .flex_shrink_0()
         };
         if self.busy.is_none() {
@@ -823,27 +709,12 @@ impl Brewhale {
             .px_2()
             .justify_start()
             .child(
-                row()
+                div()
                     .w_full()
                     .min_w_0()
-                    .gap_3()
-                    .child(
-                        Icon::new(if expanded {
-                            UiIcon::ChevronDown
-                        } else {
-                            UiIcon::ChevronRight
-                        })
-                        .size(px(18.))
-                        .text_color(muted(cx)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    ),
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.collapsed.remove(&key) {
@@ -977,150 +848,96 @@ impl Brewhale {
             .child(list)
             .into_any_element()
     }
-    fn dns(&self, s: &Snapshot, cx: &mut Context<Self>) -> AnyElement {
-        let snapshot = s.clone();
-        let mut info = card(cx);
+    fn dns_settings(&self, s: &Snapshot, cx: &mut Context<Self>) -> Div {
+        let mut info = card(cx).child(heading("DNS"));
         for (label, key, default) in [
             ("Direct traffic", "direct", "https://1.1.1.1/dns-query"),
             ("VPN traffic", "proxy", "https://1.1.1.1/dns-query"),
             ("Address strategy", "strategy", "UseIP"),
         ] {
+            let value = s.dns.get(key).map_or(default, String::as_str);
+            let display = if key == "strategy" {
+                Editor::dns_strategy_label(value)
+            } else {
+                value
+            };
             info = info.child(
                 row()
                     .gap_4()
-                    .child(div().w(px(150.)).text_color(muted(cx)).child(label))
-                    .child(s.dns.get(key).cloned().unwrap_or_else(|| default.into())),
+                    .child(
+                        div()
+                            .w(px(150.))
+                            .flex_shrink_0()
+                            .text_size(px(14.))
+                            .text_color(muted(cx))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(display.to_owned()),
+                    ),
             );
         }
-        column()
-            .pr(px(SCROLL_GUTTER))
-            .gap_4()
-            .child(
-                div()
-                    .text_size(px(20.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("DNS resolvers"),
-            )
-            .child(info)
-            .child(
-                div()
-                    .text_color(muted(cx))
-                    .child("The system DNS is restored when the VPN disconnects."),
-            )
-            .child(
-                row().child(
+        info.child(
+            row()
+                .gap_3()
+                .child(
                     control("edit-dns", cx)
-                        .label("Edit DNS")
+                        .label("Edit DNS…")
                         .disabled_style(self.busy.is_some(), cx)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_editor(
-                                EditorKind::Dns {
-                                    snapshot: snapshot.clone(),
-                                },
-                                window,
-                                cx,
-                            )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(snapshot) = this.snapshot.clone() {
+                                this.open_editor(EditorKind::Dns { snapshot }, window, cx)
+                            }
                         })),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .text_color(muted(cx))
+                        .child("System DNS is restored when you disconnect."),
                 ),
-            )
-            .into_any_element()
-    }
-    fn subscription_information(
-        &self,
-        key: &str,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let subscription = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.subscriptions.iter().find(|sub| sub.command_name() == key));
-        let mut information = column().gap_3();
-        if let Some(sub) = subscription {
-            for field in Field::ALL.iter().copied() {
-                if let Some(value) = subscription_info::value(field, sub) {
-                    information = information.child(
-                        row()
-                            .items_start()
-                            .flex_shrink_0()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .w(px(172.))
-                                    .flex_shrink_0()
-                                    .text_size(px(14.))
-                                    .text_color(muted(cx))
-                                    .child(field.label()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_normal()
-                                    .text_size(px(15.))
-                                    .child(value),
-                            ),
-                    );
-                }
-            }
-        } else {
-            information = information.child("This subscription is no longer available.");
-        }
-        card(cx).id("subscription-information-dialog")
-            .role(Role::Dialog).aria_label("Subscription details")
-            .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
-            .w(px(680.)).max_w_full().max_h(window.viewport_size().height - px(64.))
-            .rounded(px(DIALOG_RADIUS)).p(px(24.)).gap_4().shadow_md()
-            .child(column().flex_shrink_0().gap_2().child(heading("Subscription details"))
-                .child(div().text_color(muted(cx)).child(subscription.map(|sub| sub.name.clone()).unwrap_or_default())))
-            .child(information.id("subscription-information-scroll").min_h_0().flex_shrink_1()
-                .pr(px(SCROLL_GUTTER)).overflow_y_scrollbar())
-            .child(div().flex_shrink_0().text_size(px(14.)).text_color(muted(cx)).whitespace_normal()
-                .child("Provider information is received when the subscription refreshes. Missing values are not treated as unlimited."))
-            .child(row().flex_shrink_0().justify_between()
-                .child(control("details-display-options", cx).label("Display options…")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.subscription_details = None;
-                        this.display_options_open = true;
-                        this.display_save_error = None;
-                        this.focus_modal = true;
-                        cx.notify();
-                    })))
-                .child(control("close-subscription-information", cx).label("Done")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.subscription_details = None;
-                        window.focus(&this.focus, cx);
-                        cx.notify();
-                    }))))
-            .into_any_element()
+        )
     }
 
     fn settings(&self, s: &Snapshot, cx: &mut Context<Self>) -> AnyElement {
         let snapshot = s.clone();
         let home = s.home.clone();
         let colors = palette(cx);
+        let theme_name = self
+            .themes
+            .choices
+            .iter()
+            .find(|theme| theme.id == self.themes.selected)
+            .map(|theme| theme.name.clone())
+            .unwrap_or_default();
         let appearance = card(cx)
             .child(heading("Appearance"))
             .child(
-                div()
-                    .text_size(px(14.))
-                    .text_color(colors.muted)
-                    .child("Choose a theme or import a Zed theme JSON file."),
-            )
-            .child(
                 row()
-                    .gap_2()
+                    .gap_3()
                     .child(
-                        div().w(px(320.)).child(
-                            theme::select_control(&self.theme_select, cx)
-                                .accessibility_label("Theme")
-                                .title_prefix("Theme: "),
+                        div().flex_1().min_w_0().child(
+                            value_button("choose-theme", "Theme", theme_name, cx)
+                                .disabled_style(self.busy.is_some(), cx)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.open_panel(Panel::Themes, cx)
+                                    }),
+                                ),
                         ),
                     )
-                    .child(control("import-theme", cx).label("Import theme…").on_click(
-                        cx.listener(|this, _, window, cx| this.import_theme(window, cx)),
-                    )),
+                    .child(
+                        control("import-theme", cx)
+                            .label("Import theme…")
+                            .disabled_style(self.busy.is_some(), cx)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.import_theme(window, cx)),
+                            ),
+                    ),
             )
             .when_some(self.themes.warning.clone(), |d, warning| {
                 d.child(
@@ -1134,14 +951,12 @@ impl Brewhale {
             .child(appearance)
             .child(card(cx).child(heading("Subscription information"))
                 .child(div().text_size(px(14.)).text_color(colors.muted)
-                    .child("Choose the details shown on Servers. All available information stays in subscription details."))
+                    .child("Choose what appears on Servers. Manage shows all available details."))
                 .child(row().child(control("subscription-display-settings", cx).label("Choose visible fields…")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.display_options_open = true;
-                        this.display_save_error = None;
-                        this.focus_modal = true;
-                        cx.notify();
+                        this.open_panel(Panel::DisplayOptions(None), cx);
                     })))))
+            .child(self.dns_settings(s, cx))
             .child(card(cx).child(heading("Application")).child(format!("Brewhale {}", s.version))
                 .child(div().text_size(px(14.)).text_color(colors.muted).child(s.home.clone()))
                 .child(row().child(control("open-profile", cx).label("Open profile folder")
@@ -1212,6 +1027,15 @@ fn column() -> Div {
 fn row() -> Div {
     div().flex().items_center()
 }
+fn toolbar(cx: &App, section: impl IntoElement) -> Div {
+    row()
+        .mr(px(SCROLL_GUTTER))
+        .h(px(40.))
+        .flex_shrink_0()
+        .gap_2()
+        .child(section)
+        .child(div().w(px(1.)).h(px(20.)).mx_1().bg(palette(cx).border))
+}
 fn card(cx: &App) -> Div {
     column()
         .flex_shrink_0()
@@ -1250,13 +1074,7 @@ impl Render for Brewhale {
             .bg(palette(cx).background)
             .border_r_1()
             .border_color(border(cx));
-        for page in [
-            Page::Servers,
-            Page::Routing,
-            Page::Presets,
-            Page::Dns,
-            Page::Settings,
-        ] {
+        for page in [Page::Servers, Page::Routing, Page::Presets, Page::Settings] {
             sidebar = sidebar.child(
                 control(page.name(), cx)
                     .accessibility_label(page.name())
@@ -1277,7 +1095,6 @@ impl Render for Brewhale {
                 Page::Servers => self.servers(s, cx),
                 Page::Routing => self.routing(s, cx),
                 Page::Presets => self.presets(s, cx),
-                Page::Dns => self.dns(s, cx),
                 Page::Settings => self.settings(s, cx),
             }
         } else {
@@ -1294,8 +1111,7 @@ impl Render for Brewhale {
             || self.auto_dialog.is_some()
             || self.confirmation.is_some()
             || self.details.is_some()
-            || self.subscription_details.is_some()
-            || self.display_options_open;
+            || self.panel.is_some();
         let colors = palette(cx);
         let title_status = self.status_bar(cx);
         let mut root = row()
@@ -1326,8 +1142,7 @@ impl Render for Brewhale {
                 }
                 this.confirmation = None;
                 this.details = None;
-                this.subscription_details = None;
-                this.display_options_open = false;
+                this.panel = None;
                 this.page = Page::Settings;
                 window.focus(&this.focus, cx);
                 cx.notify();
@@ -1453,18 +1268,14 @@ impl Render for Brewhale {
                         ),
                 );
         }
-        if let Some(key) = &self.subscription_details {
+        if let Some(panel) = &self.panel {
             root = root.child(
                 self.overlay(cx)
-                    .id("subscription-information-overlay")
+                    .id("panel-overlay")
                     .key_context("BrewhaleModal")
                     .track_focus(&self.modal_focus)
-                    .focus_trap("subscription-information-trap", &self.modal_focus)
-                    .child(
-                        div()
-                            .occlude()
-                            .child(self.subscription_information(key, window, cx)),
-                    ),
+                    .focus_trap("panel-trap", &self.modal_focus)
+                    .child(div().occlude().child(self.render_panel(panel, window, cx))),
             );
         }
         if let (Some(draft), Some(s)) = (&self.auto_dialog, &self.snapshot) {
@@ -1481,20 +1292,6 @@ impl Render for Brewhale {
                     ),
             );
         }
-        if self.display_options_open {
-            root = root.child(
-                self.overlay(cx)
-                    .id("subscription-options-overlay")
-                    .key_context("BrewhaleModal")
-                    .track_focus(&self.modal_focus)
-                    .focus_trap("subscription-options-trap", &self.modal_focus)
-                    .child(
-                        div()
-                            .occlude()
-                            .child(self.subscription_display_options(window, cx)),
-                    ),
-            );
-        }
         root
     }
 }
@@ -1507,29 +1304,26 @@ impl Brewhale {
             editor.update(cx, |editor, cx| editor.dismiss(window, cx));
             return;
         }
-        // Close only the uppermost layer; display options may sit over subscription details.
-        if self.auto_dialog.is_some() {
+        if let Some(panel) = self.panel.take() {
+            match panel {
+                Panel::DisplayOptions(Some(key)) => {
+                    self.open_panel(Panel::Manage(key), cx);
+                    return;
+                }
+                Panel::RemoveTheme { .. } => {
+                    self.open_panel(Panel::Themes, cx);
+                    return;
+                }
+                _ => {}
+            }
+        } else if self.auto_dialog.is_some() {
             self.auto_dialog = None;
-        } else if self.display_options_open {
-            self.display_options_open = false;
-        } else if self.subscription_details.is_some() {
-            self.subscription_details = None;
         } else if self.details.is_some() {
             self.details = None;
         } else {
             self.confirmation = None;
         }
-        let modal_open = self.subscription_details.is_some()
-            || self.details.is_some()
-            || self.confirmation.is_some();
-        window.focus(
-            if modal_open {
-                &self.modal_focus
-            } else {
-                &self.focus
-            },
-            cx,
-        );
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 

@@ -71,10 +71,18 @@ fn rule_columns(family: &'static str, cx: &App) -> Div {
 impl Brewhale {
     pub(super) fn routing(&self, snapshot: &Snapshot, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
-        let default_selector = div().w(px(240.)).flex_shrink_0().child(
-            theme::select_control(&self.default_route_select, cx)
-                .accessibility_label("Unmatched traffic route")
-                .disabled(self.busy.is_some()),
+        let route = snapshot.default_route.clone();
+        let label = if route == "proxy" {
+            "Through VPN"
+        } else {
+            "Direct connection"
+        };
+        let default_selector = div().w(px(246.)).flex_shrink_0().child(
+            value_button("default-route", "Unmatched traffic", label.into(), cx)
+                .disabled_style(self.busy.is_some(), cx)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_panel(Panel::Route(route.clone()), cx)
+                })),
         );
 
         let mut actions = vec!["direct", "proxy", "block"];
@@ -116,27 +124,21 @@ impl Brewhale {
             );
         }
         let add_route = active.to_owned();
-        let toolbar = row()
-            .mr(px(SCROLL_GUTTER))
-            .flex_shrink_0()
-            .gap_3()
-            .child(tabs)
-            .child(div().flex_1())
-            .child(
-                control("add-rule", cx)
-                    .label("Add rule")
-                    .w(px(120.))
-                    .disabled_style(self.busy.is_some(), cx)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_editor(
-                            EditorKind::Rule {
-                                route: add_route.clone(),
-                            },
-                            window,
-                            cx,
-                        );
-                    })),
-            );
+        let toolbar = toolbar(cx, tabs).child(
+            control("add-rule", cx)
+                .label("Add rule")
+                .icon(UiIcon::Plus)
+                .disabled_style(self.busy.is_some(), cx)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_editor(
+                        EditorKind::Rule {
+                            route: add_route.clone(),
+                        },
+                        window,
+                        cx,
+                    );
+                })),
+        );
         let destination = match active {
             "direct" => "Bypass VPN",
             "proxy" => "Through VPN",

@@ -1,5 +1,4 @@
 use super::*;
-use dropdown::{ActionItem, ActionMenu};
 use gpui_kit::component::button::ButtonCustomVariant;
 
 const SERVER_PADDING: f32 = 20.;
@@ -102,72 +101,6 @@ impl Brewhale {
             window.focus(&self.focus, cx);
         }
         cx.notify();
-    }
-
-    fn subscription_menu(&self, key: String, name: String, cx: &mut Context<Self>) -> AnyElement {
-        let view = cx.entity().downgrade();
-        let info_view = view.clone();
-        let info_key = key.clone();
-        let mut menu = ActionMenu::new(
-            SharedString::from(format!("subscription-menu-{key}")),
-            "Manage subscription",
-        )
-        .trigger_label(if self.copied.as_ref().is_some_and(|(n, _)| n == &name) {
-            "Copied"
-        } else {
-            "Manage"
-        })
-        .disabled(self.busy.is_some())
-        .item(
-            ActionItem::new("Subscription details").on_click(move |_, cx| {
-                let _ = info_view.update(cx, |this, cx| {
-                    this.subscription_details = Some(info_key.clone());
-                    this.focus_modal = true;
-                    cx.notify();
-                });
-            }),
-        );
-        let display_view = view.clone();
-        menu = menu
-            .item(ActionItem::new("Display options…").on_click(move |_, cx| {
-                let _ = display_view.update(cx, |this, cx| {
-                    this.display_options_open = true;
-                    this.display_save_error = None;
-                    this.focus_modal = true;
-                    cx.notify();
-                });
-            }))
-            .separator();
-        for (label, work) in [
-            ("Edit subscription", Work::Edit(key.clone())),
-            ("Copy subscription link", Work::Copy(key.clone())),
-        ] {
-            let view = view.clone();
-            menu = menu.item(ActionItem::new(label).on_click(move |_, cx| {
-                let _ = view.update(cx, |this, cx| {
-                    this.work("Loading…", work.clone(), false, cx)
-                });
-            }));
-        }
-        menu.separator()
-            .item(
-                ActionItem::new("Remove subscription")
-                    .danger()
-                    .on_click(move |_, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.confirm(
-                                "Remove subscription".into(),
-                                format!("Remove {name} and its servers?"),
-                                Work::Command(
-                                    vec!["sub".into(), "remove".into(), "--".into(), key.clone()],
-                                    None,
-                                ),
-                                cx,
-                            );
-                        });
-                    }),
-            )
-            .into_any_element()
     }
 
     fn connection_card(
@@ -291,22 +224,16 @@ impl Brewhale {
     }
 
     fn server_toolbar(&self, cx: &mut Context<Self>) -> Div {
-        row()
-            .mr(px(SCROLL_GUTTER))
-            .h(px(40.))
-            .flex_shrink_0()
-            .gap_2()
-            .child(heading("Subscriptions"))
-            .child(div().flex_1())
-            .when(self.search_open, |bar| {
-                bar.child(
-                    div()
-                        .key_context("ServerSearch")
-                        .w(px(234.))
-                        .min_w_0()
-                        .child(Input::new(&self.search).text_size(px(15.)).h(px(38.))),
-                )
-            })
+        toolbar(cx, heading("Subscriptions"))
+            .child(
+                control("add-sub", cx)
+                    .label("Add subscription")
+                    .icon(UiIcon::Plus)
+                    .disabled_style(self.busy.is_some(), cx)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_editor(EditorKind::SubscriptionAdd, window, cx)
+                    })),
+            )
             .child(
                 control("find-server", cx)
                     .w(px(40.))
@@ -329,15 +256,15 @@ impl Brewhale {
                         this.set_search(!this.search_open, window, cx);
                     })),
             )
-            .child(
-                control("add-sub", cx)
-                    .label("Add subscription")
-                    .icon(UiIcon::Plus)
-                    .disabled_style(self.busy.is_some(), cx)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_editor(EditorKind::SubscriptionAdd, window, cx)
-                    })),
-            )
+            .when(self.search_open, |bar| {
+                bar.child(
+                    div()
+                        .key_context("ServerSearch")
+                        .w(px(234.))
+                        .min_w_0()
+                        .child(Input::new(&self.search).text_size(px(15.)).h(px(38.))),
+                )
+            })
     }
 
     fn subscription_header(
@@ -365,7 +292,19 @@ impl Brewhale {
                     .flex_shrink_0()
                     .gap(px(SERVER_GAP))
                     .pr(px(SERVER_PADDING - 12.))
-                    .child(self.subscription_menu(key.clone(), sub.name.clone(), cx))
+                    .child(
+                        control(SharedString::from(format!("manage-{key}")), cx)
+                            .label("Manage")
+                            .accessibility_label(format!("Manage subscription {}", sub.name))
+                            .w(px(100.))
+                            .disabled_style(self.busy.is_some(), cx)
+                            .on_click(cx.listener({
+                                let key = key.clone();
+                                move |this, _, _, cx| {
+                                    this.open_panel(Panel::Manage(key.clone()), cx)
+                                }
+                            })),
+                    )
                     .child(
                         self.button(
                             SharedString::from(format!("update-sub-{key}")),

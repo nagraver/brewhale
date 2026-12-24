@@ -1,15 +1,10 @@
-use super::{
-    dropdown::{Select, SelectState},
-    preferences,
-};
+use super::preferences;
 use gpui_kit::component::{
-    Disableable, FocusableExt, Selectable, Sizable, Theme, ThemeMode,
+    Disableable, FocusableExt, Selectable, Theme, ThemeMode,
     button::{Button, ButtonCustomVariant, ButtonVariants},
     scroll::ScrollbarMode,
 };
-use gpui_kit::{
-    App, BoxShadow, Entity, Global, Hsla, Rgba, SharedString, prelude::*, px, rgb, rgba,
-};
+use gpui_kit::{App, BoxShadow, Global, Hsla, Rgba, prelude::*, px, rgb, rgba};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -189,19 +184,6 @@ impl ButtonStateExt for Button {
     }
 }
 
-/// A shared trigger and list size for every setting that chooses a value.
-pub fn select_control(state: &Entity<SelectState<Vec<SharedString>>>, cx: &App) -> Select {
-    let p = palette(cx);
-    Select::new(state)
-        .large()
-        .h(px(44.))
-        .text_size(px(16.))
-        .px(px(14.))
-        .bg(p.element)
-        .border_color(p.border)
-        .rounded(px(CONTROL_RADIUS))
-}
-
 #[derive(Clone)]
 pub struct ThemeChoice {
     pub id: String,
@@ -220,6 +202,9 @@ pub struct ThemeCatalog {
     pub warning: Option<String>,
     home: PathBuf,
     entries: Vec<Entry>,
+    // Only the content-addressed copies created by Import are removable.
+    // Each variant belongs to the same immutable JSON family.
+    imported: HashMap<String, usize>,
 }
 
 impl ThemeCatalog {
@@ -229,6 +214,7 @@ impl ThemeCatalog {
             selected: DARK_ID.into(),
             warning: None,
             home: home.into(),
+            imported: HashMap::new(),
             entries: vec![
                 Entry {
                     choice: ThemeChoice {
@@ -254,7 +240,7 @@ impl ThemeCatalog {
                 for path in files {
                     match read_bounded(&path, MAX_FILE_BYTES).and_then(|bytes| parse_family(&bytes))
                     {
-                        Ok(entries) => catalog.merge(entries),
+                        Ok(entries) => catalog.merge(&path, entries),
                         Err(_) => {
                             catalog.warning = Some("Some local themes could not be loaded.".into())
                         }
@@ -338,20 +324,12 @@ impl ThemeCatalog {
                         .into(),
                 );
             }
-            let mut temporary = tempfile::NamedTempFile::new_in(&directory)
-                .map_err(|_| "The theme file could not be created.".to_string())?;
-            temporary
-                .write_all(&bytes)
-                .and_then(|_| temporary.as_file().sync_all())
-                .map_err(|_| "The theme file could not be saved.".to_string())?;
-            temporary
-                .persist_noclobber(&destination)
-                .map_err(|_| "The theme file could not be saved.".to_string())?;
+            save_copy(&destination, &bytes)?;
         }
         // The family is immutable and another window may already be using it.
         // A failed preference save must not delete its shared theme file.
         persist_selection(&self.home, &selected)?;
-        self.merge(entries);
+        self.merge(&destination, entries);
         self.refresh_choices();
         self.selected = selected;
         self.warning = None;
@@ -359,8 +337,64 @@ impl ThemeCatalog {
         Ok(())
     }
 
-    fn merge(&mut self, entries: Vec<Entry>) {
+    pub fn removal_count(&self, id: &str) -> Option<usize> {
+        self.imported.get(id).copied()
+    }
+
+    pub fn remove(&mut self, id: &str, cx: &mut App) -> Result<(), String> {
+        self.remove_copy(id)?;
+        *self = Self::load(&self.home);
+        self.apply(cx);
+        Ok(())
+    }
+
+    fn remove_copy(&self, id: &str) -> Result<(), String> {
+        let hash = family_hash(id)
+            .filter(|_| self.imported.contains_key(id))
+            .ok_or("Only imported themes can be removed.")?;
+        let directory = self.home.join("themes");
+        let path = directory.join(format!("{hash}.json"));
+        let mut removed = None;
+        let result = preferences::update(&self.home, |settings| {
+            if !fs::symlink_metadata(&directory).is_ok_and(|m| m.is_dir()) {
+                return Err("The local theme path must be a regular folder.".into());
+            }
+            let bytes = read_bounded(&path, MAX_FILE_BYTES)?;
+            if hex::encode(Sha256::digest(&bytes)) != hash {
+                return Err("The local theme file has changed. Import it again.".into());
+            }
+            fs::remove_file(&path).map_err(|_| "The local theme could not be removed.")?;
+            removed = Some(bytes);
+            if settings
+                .get("theme")
+                .and_then(Value::as_str)
+                .and_then(family_hash)
+                == Some(hash)
+            {
+                settings.insert("theme".into(), Value::String(DARK_ID.into()));
+            }
+            Ok(())
+        });
+        // A failed preference write must leave the previous selection usable.
+        // Never overwrite another instance's newly imported copy.
+        if result.is_err()
+            && let Some(bytes) = removed
+        {
+            save_copy(&path, &bytes)?;
+        }
+        result
+    }
+
+    fn merge(&mut self, path: &Path, entries: Vec<Entry>) {
+        let count = entries.len();
+        let imported = family_hash(&entries[0].choice.id).is_some_and(|hash| {
+            path.file_name()
+                .is_some_and(|name| name == format!("{hash}.json").as_str())
+        });
         for entry in entries {
+            if imported {
+                self.imported.insert(entry.choice.id.clone(), count);
+            }
             if !self
                 .entries
                 .iter()
@@ -387,6 +421,24 @@ impl ThemeCatalog {
             })
             .collect();
     }
+}
+
+fn family_hash(id: &str) -> Option<&str> {
+    Some(id.strip_prefix("local:")?.split_once(':')?.0)
+}
+
+fn save_copy(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut temporary =
+        tempfile::NamedTempFile::new_in(path.parent().ok_or("Invalid theme path.")?)
+            .map_err(|_| "The theme file could not be created.".to_string())?;
+    temporary
+        .write_all(bytes)
+        .and_then(|_| temporary.as_file().sync_all())
+        .map_err(|_| "The theme file could not be saved.".to_string())?;
+    temporary
+        .persist_noclobber(path)
+        .map_err(|_| "The theme file could not be saved.".to_string())?;
+    Ok(())
 }
 
 #[derive(Deserialize)]

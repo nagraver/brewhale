@@ -1,9 +1,9 @@
-use super::dropdown::{SelectEvent, SelectState};
 use super::models::{Asset, Snapshot, SubscriptionDetails};
-use super::theme::{ButtonStateExt, CONTROL_RADIUS, DIALOG_RADIUS, palette, select_control};
+use super::theme::{ButtonStateExt, CONTROL_RADIUS, DIALOG_RADIUS, palette};
+use super::{dialog_card, option_button, value_button};
 use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::{
-    IndexPath, Sizable,
+    Sizable,
     button::Button,
     input::{Input, InputEvent, InputState},
     scroll::ScrollableElement,
@@ -39,16 +39,86 @@ pub enum EditorEvent {
     },
 }
 
+#[derive(Clone, Copy)]
+enum Choice {
+    Updates,
+    Match,
+    Route,
+    Strategy,
+}
+
+impl Choice {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Updates => "Automatic updates",
+            Self::Match => "Match type",
+            Self::Route => "Route",
+            Self::Strategy => "Address strategy",
+        }
+    }
+
+    // Keep the command values independent of the labels displayed in the editor.
+    fn options(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Updates => &[
+                ("3600", "Every hour"),
+                ("21600", "Every 6 hours"),
+                ("43200", "Every 12 hours"),
+                ("86400", "Every day"),
+                ("custom", "Custom interval…"),
+            ],
+            Self::Match => &[
+                ("suffix", "Domain with subdomains"),
+                ("domain", "Exact domain"),
+                ("cidr", "IP range (CIDR)"),
+                ("geoip", "GeoIP list"),
+                ("geosite", "GeoSite list"),
+                ("process", "Process name"),
+                ("path", "Application path"),
+            ],
+            Self::Route => &[
+                ("direct", "Direct connection"),
+                ("proxy", "Through VPN"),
+                ("block", "Block"),
+            ],
+            Self::Strategy => &[
+                ("UseIP", "IPv4 and IPv6"),
+                ("UseIPv4", "IPv4 only"),
+                ("UseIPv6", "IPv6 only"),
+            ],
+        }
+    }
+
+    fn current(self, editor: &Editor) -> &'static str {
+        match self {
+            Self::Updates => editor.interval_choice,
+            Self::Match => editor.rule_type,
+            Self::Route => editor.route,
+            Self::Strategy => editor.strategy,
+        }
+    }
+
+    fn find(self, value: &str) -> Option<(&'static str, &'static str)> {
+        self.options()
+            .iter()
+            .copied()
+            .find(|(key, _)| *key == value)
+    }
+}
+
 pub struct Editor {
     kind: EditorKind,
     name: Entity<InputState>,
     value: Entity<InputState>,
     second: Entity<InputState>,
     interval: Entity<InputState>,
-    interval_choice: Entity<SelectState<Vec<SharedString>>>,
-    rule_type: Entity<SelectState<Vec<SharedString>>>,
-    route: Entity<SelectState<Vec<SharedString>>>,
-    strategy: Entity<SelectState<Vec<SharedString>>>,
+    interval_choice: &'static str,
+    rule_type: &'static str,
+    route: &'static str,
+    strategy: &'static str,
+    chooser: Option<Choice>,
+    selected_focus: FocusHandle,
+    trigger_focus: [FocusHandle; 4],
     focus: FocusHandle,
     saving: bool,
     error: Option<String>,
@@ -64,6 +134,12 @@ impl Focusable for Editor {
 }
 
 impl Editor {
+    pub(super) fn dns_strategy_label(value: &str) -> &str {
+        Choice::Strategy
+            .find(value)
+            .map_or(value, |(_, label)| label)
+    }
+
     pub fn new(mut kind: EditorKind, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut name = String::new();
         let mut value = String::new();
@@ -129,51 +205,18 @@ impl Editor {
         );
         let second = input(second, "https://…", false, window, cx);
         let interval_input = input(interval.to_string(), "Seconds", false, window, cx);
-        let choice = [3600, 21600, 43200, 86400]
-            .iter()
-            .position(|seconds| *seconds == interval)
-            .unwrap_or(4);
-        let make_select =
-            |items: &[&str], selected: usize, window: &mut Window, cx: &mut Context<Self>| {
-                let items = items
-                    .iter()
-                    .map(|value| SharedString::from((*value).to_owned()))
-                    .collect::<Vec<_>>();
-                cx.new(|cx| SelectState::new(items, Some(IndexPath::new(selected)), window, cx))
-            };
-        let interval_choice = make_select(
-            &[
-                "Every hour",
-                "Every 6 hours",
-                "Every 12 hours",
-                "Every day",
-                "Custom interval…",
-            ],
-            choice,
-            window,
-            cx,
-        );
-        let rule_type = make_select(
-            &[
-                "suffix", "domain", "cidr", "geoip", "geosite", "process", "path",
-            ],
-            0,
-            window,
-            cx,
-        );
-        let routes = ["direct", "proxy", "block"];
-        let route_index = match &kind {
+        let interval_choice = Choice::Updates
+            .find(&interval.to_string())
+            .map_or("custom", |(key, _)| key);
+        let route = match &kind {
             EditorKind::Rule { route } => {
-                routes.iter().position(|value| *value == route).unwrap_or(0)
+                Choice::Route.find(route).map_or("direct", |(key, _)| key)
             }
-            _ => 0,
+            _ => "direct",
         };
-        let route = make_select(&routes, route_index, window, cx);
-        let strategy_index = ["UseIP", "UseIPv4", "UseIPv6"]
-            .iter()
-            .position(|item| *item == strategy)
-            .unwrap_or(0);
-        let strategy = make_select(&["UseIP", "UseIPv4", "UseIPv6"], strategy_index, window, cx);
+        let strategy = Choice::Strategy
+            .find(&strategy)
+            .map_or("UseIP", |(key, _)| key);
         let mut subscriptions = Vec::new();
         for field in [&name, &value, &second, &interval_input] {
             subscriptions.push(cx.subscribe_in(field, window, |this, _, event, _, cx| {
@@ -185,36 +228,6 @@ impl Editor {
                     cx.notify();
                 }
             }));
-        }
-        subscriptions.push(cx.subscribe_in(
-            &interval_choice,
-            window,
-            |this, _, event: &SelectEvent<Vec<SharedString>>, window, cx| {
-                if let SelectEvent::Confirm(Some(choice)) = event {
-                    let seconds = match choice.as_ref() {
-                        "Every hour" => Some("3600"),
-                        "Every 6 hours" => Some("21600"),
-                        "Every 12 hours" => Some("43200"),
-                        "Every day" => Some("86400"),
-                        _ => None,
-                    };
-                    if let Some(seconds) = seconds {
-                        this.interval
-                            .update(cx, |input, cx| input.set_value(seconds, window, cx));
-                    }
-                    this.error = None;
-                    cx.notify();
-                }
-            },
-        ));
-        for select in [&rule_type, &route, &strategy] {
-            subscriptions.push(cx.subscribe(
-                select,
-                |this, _, _: &SelectEvent<Vec<SharedString>>, cx| {
-                    this.error = None;
-                    cx.notify();
-                },
-            ));
         }
         // Only the input entity keeps the link while the form is open.
         if let EditorKind::SubscriptionEdit { details, .. } = &mut kind {
@@ -238,9 +251,12 @@ impl Editor {
             second,
             interval: interval_input,
             interval_choice,
-            rule_type,
+            rule_type: "suffix",
             route,
             strategy,
+            chooser: None,
+            selected_focus: cx.focus_handle(),
+            trigger_focus: std::array::from_fn(|_| cx.focus_handle()),
             focus: cx.focus_handle(),
             saving: false,
             error: None,
@@ -275,6 +291,10 @@ impl Editor {
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chooser.is_some() {
+            self.close_choice(window, cx);
+            return;
+        }
         if self.saving && !self.can_cancel_save() {
             return;
         }
@@ -295,14 +315,6 @@ impl Editor {
 
     fn asset<'a>(snapshot: &'a Snapshot, key: &str) -> Option<&'a Asset> {
         snapshot.geodata.as_ref().and_then(|assets| assets.get(key))
-    }
-
-    fn selected(select: &Entity<SelectState<Vec<SharedString>>>, cx: &App) -> String {
-        select
-            .read(cx)
-            .selected_value()
-            .map(|value| value.to_string())
-            .unwrap_or_default()
     }
 
     fn valid(&self, cx: &App) -> bool {
@@ -346,7 +358,7 @@ impl Editor {
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
-        if self.saving || !self.valid(cx) {
+        if self.saving || self.chooser.is_some() || !self.valid(cx) {
             return;
         }
         let name = self.name.read(cx).value().trim().to_owned();
@@ -394,9 +406,9 @@ impl Editor {
                 "rule".into(),
                 "add".into(),
                 "--".into(),
-                Self::selected(&self.rule_type, cx),
+                self.rule_type.into(),
                 value,
-                Self::selected(&self.route, cx),
+                self.route.into(),
             ],
             EditorKind::Preset => vec![
                 "preset".into(),
@@ -412,7 +424,7 @@ impl Editor {
                     "dns".into(),
                     "set".into(),
                     "--strategy".into(),
-                    Self::selected(&self.strategy, cx),
+                    self.strategy.into(),
                 ];
                 if snapshot.dns.get("direct") != Some(&value) {
                     args.push(format!("--direct={value}"));
@@ -514,12 +526,10 @@ impl Editor {
             )
     }
 
-    fn select_field(
-        &self,
-        title: &'static str,
-        state: &Entity<SelectState<Vec<SharedString>>>,
-        cx: &App,
-    ) -> Div {
+    fn choice_field(&self, choice: Choice, cx: &mut Context<Self>) -> Div {
+        let title = choice.title();
+        let current = choice.current(self);
+        let label = choice.find(current).map_or(current, |(_, label)| label);
         div()
             .flex()
             .flex_col()
@@ -527,10 +537,86 @@ impl Editor {
             .w_full()
             .child(Self::label(title, cx))
             .child(
-                select_control(state, cx)
-                    .accessibility_label(title)
-                    .disabled(self.saving)
-                    .w_full(),
+                value_button(title, title, label.to_owned(), cx)
+                    .track_focus(&self.trigger_focus[choice as usize])
+                    .disabled_style(self.saving, cx)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.chooser = Some(choice);
+                        window.focus(&this.selected_focus, cx);
+                        cx.notify();
+                    })),
+            )
+    }
+
+    fn close_choice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(choice) = self.chooser.take() {
+            window.focus(&self.trigger_focus[choice as usize], cx);
+            cx.notify();
+        }
+    }
+
+    fn choose(
+        &mut self,
+        choice: Choice,
+        key: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match choice {
+            Choice::Updates => {
+                self.interval_choice = key;
+                if key != "custom" {
+                    self.interval
+                        .update(cx, |input, cx| input.set_value(key, window, cx));
+                }
+            }
+            Choice::Match => self.rule_type = key,
+            Choice::Route => self.route = key,
+            Choice::Strategy => self.strategy = key,
+        }
+        self.error = None;
+        self.close_choice(window, cx);
+    }
+
+    fn choice_dialog(
+        &self,
+        choice: Choice,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let mut options = div()
+            .id("editor-options")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .flex_shrink_1()
+            .min_h_0()
+            .overflow_y_scrollbar();
+        let current = choice.current(self);
+        for &(key, label) in choice.options() {
+            options =
+                options.child(
+                    option_button(key, label.to_owned(), key == current, cx)
+                        .flex_shrink_0()
+                        .when(key == current, |b| b.track_focus(&self.selected_focus))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.choose(choice, key, window, cx)
+                        })),
+                );
+        }
+        dialog_card("editor-choice", choice.title(), 480., window, cx)
+            .occlude()
+            .key_context("BrewhaleEditor")
+            .on_action(
+                cx.listener(|this, _: &CancelEditor, window, cx| this.close_choice(window, cx)),
+            )
+            .child(options)
+            .child(
+                div().flex().flex_shrink_0().justify_end().child(
+                    super::control("cancel-choice", cx)
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, window, cx| this.close_choice(window, cx))),
+                ),
             )
     }
 
@@ -556,6 +642,11 @@ impl Editor {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(choice) = self.chooser {
+            return self
+                .choice_dialog(choice, window, cx)
+                .focus_trap("brewhale-editor-focus", &self.focus);
+        }
         let colors = palette(cx);
         let title = match self.kind {
             EditorKind::SubscriptionAdd => "Add subscription",
@@ -604,23 +695,21 @@ impl Render for Editor {
             }
             EditorKind::Rule { .. } => {
                 fields = fields
-                    .child(self.select_field("Match", &self.rule_type, cx))
+                    .child(self.choice_field(Choice::Match, cx))
                     .child(self.field("Value", &self.value, cx))
-                    .when(Self::selected(&self.rule_type, cx) == "path", |fields| {
-                        fields.child(div().flex().child(
-                            Self::button("choose-app", "Choose application…")
-                                .map(|b| super::theme::quiet_button(b, cx))
-                                .disabled_style(self.saving, cx)
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.choose_file(window, cx)),
-                                ),
-                        ))
+                    .when(self.rule_type == "path", |fields| {
+                        fields.child(
+                            div().flex().child(
+                                Self::button("choose-app", "Choose application…")
+                                    .map(|b| super::theme::quiet_button(b, cx))
+                                    .disabled_style(self.saving, cx)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.choose_file(window, cx)
+                                    })),
+                            ),
+                        )
                     })
-                    .child(self.select_field("Route", &self.route, cx))
-                    .child(Self::hint(
-                        "Suffix matches a domain and its subdomains. Process matches an executable name; path matches an application or executable path.",
-                        cx,
-                    ));
+                    .child(self.choice_field(Choice::Route, cx));
             }
             EditorKind::Preset => {
                 fields = fields
@@ -645,7 +734,7 @@ impl Render for Editor {
                 fields = fields
                     .child(self.field("Direct DNS", &self.value, cx))
                     .child(self.field("VPN DNS", &self.second, cx))
-                    .child(self.select_field("Address strategy", &self.strategy, cx))
+                    .child(self.choice_field(Choice::Strategy, cx))
                     .child(Self::hint(
                         "Use an HTTPS URL with an IP address, such as https://1.1.1.1/dns-query.",
                         cx,
@@ -678,9 +767,8 @@ impl Render for Editor {
                 | EditorKind::Preset
                 | EditorKind::Geodata { .. }
         ) {
-            fields =
-                fields.child(self.select_field("Automatic updates", &self.interval_choice, cx));
-            if Self::selected(&self.interval_choice, cx) == "Custom interval…" {
+            fields = fields.child(self.choice_field(Choice::Updates, cx));
+            if self.interval_choice == "custom" {
                 fields = fields
                     .child(self.field("Update interval in seconds", &self.interval, cx))
                     .child(Self::hint("Minimum 60 seconds.", cx));

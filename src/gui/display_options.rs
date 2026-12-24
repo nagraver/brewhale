@@ -123,7 +123,7 @@ impl Brewhale {
                     .text_size(px(14.))
                     .text_color(colors.muted)
                     .whitespace_normal()
-                    .child("Hidden fields remain in Subscription details. Fields the provider has not supplied stay hidden on Servers."),
+                    .child("Manage shows all available details. Missing fields stay hidden on Servers."),
             )
             .when_some(self.display_save_error.clone(), |d, error| {
                 d.child(div().text_color(colors.error).child(error))
@@ -133,9 +133,7 @@ impl Brewhale {
                     control("close-display-options", cx)
                         .label("Done")
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.display_options_open = false;
-                            window.focus(&this.focus, cx);
-                            cx.notify();
+                            this.dismiss_overlay(window, cx);
                         })),
                 ),
             )
