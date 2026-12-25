@@ -5,34 +5,6 @@ const SERVER_PADDING: f32 = 20.;
 const SERVER_GAP: f32 = 10.;
 const PING_WIDTH: f32 = 80.;
 
-// Header and rows must reserve exactly the same space for the name and Ping.
-#[derive(Clone, Copy)]
-struct ServerColumns {
-    protocol: f32,
-    transport: f32,
-    security: f32,
-}
-
-impl ServerColumns {
-    fn new(window: &Window) -> Self {
-        let scale = ((f32::from(window.viewport_size().width) - 900.) / 180.).clamp(0., 1.);
-        Self {
-            protocol: 92. + 8. * scale,
-            transport: 78. + 26. * scale,
-            security: 116. + 40. * scale,
-        }
-    }
-}
-
-fn server_field(value: impl Into<SharedString>, width: f32) -> Div {
-    div()
-        .w(px(width))
-        .flex_shrink_0()
-        .overflow_hidden()
-        .text_ellipsis()
-        .child(value.into())
-}
-
 impl Brewhale {
     fn ping(&mut self, sub: String, server: Option<String>, cx: &mut Context<Self>) {
         if self.busy.is_some() || self.ping_cancel.is_some() {
@@ -108,7 +80,6 @@ impl Brewhale {
     }
 
     pub(super) fn set_search(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.search_open = open;
         if open {
             self.search.update(cx, |input, cx| input.focus(window, cx));
         } else {
@@ -240,47 +211,31 @@ impl Brewhale {
     }
 
     fn server_toolbar(&self, cx: &mut Context<Self>) -> Div {
-        toolbar(cx, heading("Subscriptions"))
+        toolbar()
+            .child(heading("Subscriptions").flex_shrink_0())
             .child(
-                action_button("add-sub", cx)
-                    .label("Add subscription")
-                    .icon(UiIcon::Plus)
+                div().flex_1().min_w_0().key_context("ServerSearch").child(
+                    Input::new(&self.search)
+                        .aria_label("Search servers")
+                        .prefix(
+                            Icon::new(UiIcon::Search)
+                                .size(px(17.))
+                                .text_color(muted(cx)),
+                        )
+                        .cleanable(true)
+                        .w_full()
+                        .h(px(44.))
+                        .rounded(px(CONTROL_RADIUS))
+                        .text_size(px(15.)),
+                ),
+            )
+            .child(
+                toolbar_add("add-sub", "Add subscription", cx)
                     .disabled_style(self.busy.is_some(), cx)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_editor(EditorKind::SubscriptionAdd, window, cx)
                     })),
             )
-            .child(
-                action_button("find-server", cx)
-                    .w(px(40.))
-                    .icon(if self.search_open {
-                        UiIcon::Close
-                    } else {
-                        UiIcon::Search
-                    })
-                    .accessibility_label(if self.search_open {
-                        "Close search"
-                    } else {
-                        "Search servers"
-                    })
-                    .tooltip(if self.search_open {
-                        "Close search"
-                    } else {
-                        "Search servers  ⌘F"
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.set_search(!this.search_open, window, cx);
-                    })),
-            )
-            .when(self.search_open, |bar| {
-                bar.child(
-                    div()
-                        .key_context("ServerSearch")
-                        .w(px(234.))
-                        .min_w_0()
-                        .child(Input::new(&self.search).text_size(px(15.)).h(px(38.))),
-                )
-            })
     }
 
     fn subscription_header(
@@ -297,20 +252,36 @@ impl Brewhale {
             .ping_cancel
             .as_ref()
             .is_some_and(|(active, _)| active == &key);
+        let toggle_key = collapse_key.clone();
         let header = row()
             .h(px(60.))
             .flex_shrink_0()
             .px(px(12.))
             .gap_2()
-            .child(self.group_toggle(
-                collapse_key,
-                sub.name.clone(),
-                (!expanded).then(|| "Show servers".into()),
-                expanded,
-                cx,
-            ))
+            .child(
+                self.group_toggle(
+                    collapse_key,
+                    sub.name.clone(),
+                    Some(
+                        if expanded {
+                            "Hide servers"
+                        } else {
+                            "Show servers"
+                        }
+                        .into(),
+                    ),
+                    expanded,
+                    cx,
+                )
+                .cursor_pointer()
+                .custom(ButtonCustomVariant::new(cx).foreground(colors.text)),
+            )
             .child(
                 row()
+                    // Keep the entire action strip independent, including disabled buttons.
+                    .id(SharedString::from(format!("subscription-actions-{key}")))
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .cursor_default()
                     .flex_shrink_0()
                     .gap_1()
                     .mr(px(SERVER_PADDING - 16.))
@@ -373,12 +344,11 @@ impl Brewhale {
                             })),
                     ),
             );
-        let mut group = card(cx)
-            .id(SharedString::from(format!("subscription-{key}")))
+        let mut summary = column()
+            .id(SharedString::from(format!("summary-{key}")))
             .flex_shrink_0()
-            .p_0()
-            .gap_0()
-            .overflow_hidden()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(&toggle_key, cx)))
             .child(header);
         let mut info = row()
             .flex_wrap()
@@ -416,16 +386,21 @@ impl Brewhale {
             );
         }
         if has_info {
-            group = group.child(info);
+            summary = summary.child(info);
         }
-        group
+        card(cx)
+            .id(SharedString::from(format!("subscription-{key}")))
+            .p_0()
+            .gap_0()
+            .overflow_hidden()
+            .child(summary)
     }
 
     fn server_row(
         &self,
         key: &str,
         node: &models::Server,
-        columns: ServerColumns,
+
         selected: bool,
         selection_disabled: bool,
         cx: &mut Context<Self>,
@@ -434,8 +409,6 @@ impl Brewhale {
         let id = node.id.clone();
         let secondary = if selection_disabled {
             colors.disabled
-        } else if selected {
-            colors.selected_text()
         } else {
             colors.muted
         };
@@ -456,7 +429,7 @@ impl Brewhale {
         } else {
             &node.security
         };
-        let description = format!("{} · {protocol} · {transport} · {security}", node.name);
+        let details = format!("{protocol} · {transport} · {security}");
         let (ping_label, ping_tooltip) = match self.latency.get(&id) {
             Some(result) => match &result.error {
                 Some(error) => (
@@ -482,8 +455,8 @@ impl Brewhale {
             .child(
                 control(SharedString::from(format!("server-{key}-{id}")), cx)
                     .accessibility_label(format!(
-                        "{}{}",
-                        description,
+                        "{} · {details}{}",
+                        node.name,
                         if selected {
                             ", selected"
                         } else {
@@ -497,44 +470,42 @@ impl Brewhale {
                     .border_0()
                     .pl(px(SERVER_PADDING))
                     .pr(px(SERVER_PADDING + PING_WIDTH + SERVER_GAP))
-                    .custom(
-                        ButtonCustomVariant::new(cx)
-                            .foreground(colors.text)
-                            .hover(colors.hover)
-                            .hover_foreground(colors.text)
-                            .active(colors.hover),
-                    )
-                    .selected_style(selected, cx)
+                    .custom(ButtonCustomVariant::new(cx).foreground(colors.text))
+                    .selected(selected)
                     .disabled_style(selection_disabled, cx)
+                    .bg(colors.panel)
+                    .when(!selection_disabled, |button| button.cursor_pointer())
                     .child(
-                        row()
+                        column()
                             .w_full()
                             .min_w_0()
-                            .gap(px(SERVER_GAP))
+                            .gap_1()
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .line_height(px(21.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(if selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .child(node.name.clone()),
+                                    )
+                                    .child(div().w(px(18.)).flex_shrink_0().when(selected, |d| {
+                                        d.child(Icon::new(UiIcon::Check).size(px(18.)))
+                                    })),
+                            )
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_normal()
-                                    .line_height(px(21.))
-                                    .line_clamp(2)
-                                    .child(node.name.clone()),
-                            )
-                            .child(
-                                server_field(protocol, columns.protocol)
+                                    .truncate()
                                     .text_size(px(14.))
-                                    .text_color(secondary),
-                            )
-                            .child(
-                                server_field(transport.to_owned(), columns.transport)
-                                    .text_size(px(14.))
-                                    .text_color(secondary),
-                            )
-                            .child(
-                                server_field(security.to_owned(), columns.security)
-                                    .text_size(px(14.))
-                                    .text_color(secondary),
+                                    .line_height(px(18.))
+                                    .text_color(secondary)
+                                    .child(details),
                             ),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.select_server(&id, cx))),
@@ -551,27 +522,6 @@ impl Brewhale {
                     .tooltip(ping_tooltip)
                     .w(px(PING_WIDTH))
                     .px_1()
-                    .custom(
-                        ButtonCustomVariant::new(cx)
-                            .foreground(if selected {
-                                colors.selected_text()
-                            } else {
-                                colors.text
-                            })
-                            .hover_foreground(colors.hover_text())
-                            .hover(colors.button_hover)
-                            .active(colors.hover),
-                    )
-                    .map(|button| {
-                        theme::focus_button(
-                            button,
-                            if selected {
-                                colors.selected_text()
-                            } else {
-                                colors.text
-                            },
-                        )
-                    })
                     .disabled_style(self.busy.is_some() || self.ping_cancel.is_some(), cx)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
@@ -580,13 +530,7 @@ impl Brewhale {
             )
     }
 
-    pub(super) fn servers(
-        &self,
-        s: &Snapshot,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let columns = ServerColumns::new(window);
+    pub(super) fn servers(&self, s: &Snapshot, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let choice = s.displayed_selection();
         let selection_disabled =
@@ -620,26 +564,10 @@ impl Brewhale {
             let expanded = !self.collapsed.contains(&collapse_key);
             let mut group = self.subscription_header(sub, collapse_key, expanded, cx);
             if expanded {
-                group = group.child(
-                    row()
-                        .px(px(SERVER_PADDING))
-                        .py_2()
-                        .gap(px(SERVER_GAP))
-                        .border_t_1()
-                        .border_color(border(cx))
-                        .text_size(px(13.))
-                        .text_color(colors.muted)
-                        .child(div().flex_1().min_w_0().child("Server"))
-                        .child(server_field("Protocol", columns.protocol))
-                        .child(server_field("Transport", columns.transport))
-                        .child(server_field("Security", columns.security))
-                        .child(server_field("Latency", PING_WIDTH).text_center()),
-                );
                 for node in matching {
                     group = group.child(self.server_row(
                         &key,
                         node,
-                        columns,
                         node.id == choice,
                         selection_disabled,
                         cx,

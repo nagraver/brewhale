@@ -108,7 +108,6 @@ struct Brewhale {
     busy: Option<String>,
     pending_selection: Option<String>,
     search: Entity<InputState>,
-    search_open: bool,
     auto_dialog: Option<auto_select::Draft>,
     collapsed: HashSet<String>,
     routing_action: Option<String>,
@@ -188,7 +187,6 @@ impl Brewhale {
             busy: None,
             pending_selection: None,
             search,
-            search_open: false,
             auto_dialog: None,
             collapsed: HashSet::new(),
             routing_action: None,
@@ -691,6 +689,13 @@ impl Brewhale {
         div().relative().flex_1().min_w_0().h(px(32.)).child(bar)
     }
 
+    fn toggle_group(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.collapsed.remove(key) {
+            self.collapsed.insert(key.to_owned());
+        }
+        cx.notify();
+    }
+
     fn group_toggle(
         &self,
         key: String,
@@ -733,10 +738,8 @@ impl Brewhale {
                     }),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.collapsed.remove(&key) {
-                    this.collapsed.insert(key.clone());
-                }
-                cx.notify();
+                cx.stop_propagation();
+                this.toggle_group(&key, cx);
             }))
     }
 
@@ -848,7 +851,9 @@ impl Brewhale {
             .gap_4()
             .size_full()
             .child(
-                toolbar(cx, heading("Presets"))
+                toolbar()
+                    .gap_2()
+                    .child(heading("Presets").mr_2())
                     .child(
                         action_button("add-preset", cx)
                             .icon(UiIcon::Plus)
@@ -1115,14 +1120,21 @@ fn action_style(button: Button, cx: &App) -> Button {
         .border_color(palette(cx).border)
 }
 
-fn toolbar(cx: &App, section: impl IntoElement) -> Div {
+fn toolbar() -> Div {
     row()
         .mr(px(SCROLL_GUTTER))
         .h(px(44.))
         .flex_shrink_0()
-        .gap_2()
-        .child(div().flex_shrink_0().mr_2().child(section))
-        .bg(palette(cx).background)
+        .gap_3()
+}
+
+fn toolbar_add(id: &'static str, label: &'static str, cx: &App) -> Button {
+    action_button(id, cx)
+        .icon(UiIcon::Plus)
+        .label(label)
+        .flex_shrink_0()
+        .w(px(196.))
+        .h(px(44.))
 }
 fn card(cx: &App) -> Div {
     column()
@@ -1180,7 +1192,7 @@ impl Render for Brewhale {
         }
         let content = if let Some(s) = &self.snapshot {
             match self.page {
-                Page::Servers => self.servers(s, window, cx),
+                Page::Servers => self.servers(s, cx),
                 Page::Routing => self.routing(s, cx),
                 Page::Presets => self.presets(s, cx),
                 Page::Settings => self.settings(s, cx),

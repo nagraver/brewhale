@@ -107,7 +107,8 @@ impl Brewhale {
             .p_1()
             .rounded(px(CONTROL_RADIUS))
             .bg(colors.element)
-            .flex_shrink_0();
+            .flex_1()
+            .min_w_0();
         for action in &actions {
             let count = snapshot
                 .rules
@@ -120,7 +121,8 @@ impl Brewhale {
                 control(SharedString::from(format!("routing-tab-{action}")), cx)
                     .accessibility_label(format!("{} rules: {count}", route_name(&action)))
                     .label(format!("{}  {count}", route_name(&action)))
-                    .min_w(px(104.))
+                    .flex_1()
+                    .min_w_0()
                     .h(px(36.))
                     .rounded(px(8.))
                     .selected_style(selected, cx)
@@ -131,10 +133,8 @@ impl Brewhale {
             );
         }
         let add_route = active.to_owned();
-        let toolbar = toolbar(cx, tabs).child(
-            action_button("add-rule", cx)
-                .label("Add rule")
-                .icon(UiIcon::Plus)
+        let toolbar = toolbar().child(tabs).child(
+            toolbar_add("add-rule", "Add rule", cx)
                 .disabled_style(self.busy.is_some(), cx)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_editor(
