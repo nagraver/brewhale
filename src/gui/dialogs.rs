@@ -35,36 +35,6 @@ pub(super) fn dialog_card(
         .child(heading(title).flex_shrink_0())
 }
 
-pub(super) fn value_button(
-    id: &'static str,
-    title: &'static str,
-    value: String,
-    cx: &App,
-) -> Button {
-    let colors = palette(cx);
-    control(id, cx)
-        .accessibility_label(format!("{title}, {value}, change"))
-        .w_full()
-        .h(px(44.))
-        .px_3()
-        .bg(colors.element)
-        .border_1()
-        .border_color(colors.border)
-        .child(
-            row()
-                .w_full()
-                .min_w_0()
-                .gap_3()
-                .child(div().flex_1().min_w_0().truncate().child(value))
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .text_color(colors.muted)
-                        .child("Change"),
-                ),
-        )
-}
-
 pub(super) fn option_button(
     id: impl Into<ElementId>,
     title: String,

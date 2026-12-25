@@ -12,7 +12,7 @@ mod theme;
 
 use backend::Backend;
 use brewhale::model::AutoSelect;
-use dialogs::{Panel, dialog_card, option_button, value_button};
+use dialogs::{Panel, dialog_card, option_button};
 use editor::{Editor, EditorEvent, EditorKind};
 use gpui_kit::assets::IconName as UiIcon;
 use gpui_kit::base::FocusTrapElement;
@@ -876,9 +876,7 @@ impl Brewhale {
     fn dns_settings(&self, s: &Snapshot, cx: &mut Context<Self>) -> Div {
         let mut info = card(cx).child(
             settings_header("DNS", "System DNS is restored on disconnect.", cx).child(
-                action_button("edit-dns", cx)
-                    .label("Edit DNS")
-                    .w(px(184.))
+                settings_action("edit-dns", "Edit DNS", cx)
                     .disabled_style(self.busy.is_some(), cx)
                     .on_click(cx.listener(|this, _, window, cx| {
                         if let Some(snapshot) = this.snapshot.clone() {
@@ -935,9 +933,7 @@ impl Brewhale {
         let appearance = card(cx)
             .child(
                 settings_header("Appearance", theme_name, cx).child(
-                    action_button("choose-theme", cx)
-                        .label("Change theme")
-                        .w(px(184.))
+                    settings_action("choose-theme", "Change theme", cx)
                         .disabled_style(self.busy.is_some(), cx)
                         .on_click(cx.listener(|this, _, _, cx| this.open_panel(Panel::Themes, cx))),
                 ),
@@ -956,12 +952,11 @@ impl Brewhale {
             cx,
         )
         .child(
-            action_button("subscription-display-settings", cx)
-                .label("Choose fields")
-                .w(px(184.))
-                .on_click(cx.listener(|this, _, _, cx| {
+            settings_action("subscription-display-settings", "Choose fields", cx).on_click(
+                cx.listener(|this, _, _, cx| {
                     this.open_panel(Panel::DisplayOptions(None), cx);
-                })),
+                }),
+            ),
         );
         let application = settings_header(
             "Application",
@@ -969,18 +964,15 @@ impl Brewhale {
             cx,
         )
         .child(
-            action_button("open-profile", cx)
-                .label("Open profile folder")
-                .w(px(184.))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    match url::Url::from_directory_path(&home) {
-                        Ok(url) => cx.open_url(url.as_str()),
-                        Err(()) => {
-                            this.error = Some("The profile folder path is not absolute.".into());
-                            cx.notify();
-                        }
+            settings_action("open-profile", "Open profile folder", cx).on_click(cx.listener(
+                move |this, _, _, cx| match url::Url::from_directory_path(&home) {
+                    Ok(url) => cx.open_url(url.as_str()),
+                    Err(()) => {
+                        this.error = Some("The profile folder path is not absolute.".into());
+                        cx.notify();
                     }
-                })),
+                },
+            )),
         );
         let asset_status = |key: &str| {
             if s.geodata.as_ref().is_some_and(|g| g.contains_key(key)) {
@@ -1008,9 +1000,7 @@ impl Brewhale {
             .map(|b| action_style(b, cx)),
         )
         .child(
-            action_button("edit-geodata", cx)
-                .label("Configure sources")
-                .w(px(184.))
+            settings_action("edit-geodata", "Configure sources", cx)
                 .disabled_style(self.busy.is_some(), cx)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_editor(
@@ -1107,6 +1097,13 @@ fn settings_header(title: &'static str, subtitle: impl Into<SharedString>, cx: &
                     .child(subtitle.into()),
             ),
     )
+}
+
+fn settings_action(id: &'static str, label: &'static str, cx: &App) -> Button {
+    action_button(id, cx)
+        .label(label)
+        .flex_shrink_0()
+        .w(px(184.))
 }
 
 fn action_button(id: impl Into<ElementId>, cx: &App) -> Button {

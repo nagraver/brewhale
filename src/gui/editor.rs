@@ -1,6 +1,6 @@
 use super::models::{Asset, Snapshot, SubscriptionDetails};
 use super::theme::{ButtonStateExt, CONTROL_RADIUS, DIALOG_RADIUS, palette};
-use super::{dialog_card, option_button, value_button};
+use super::{action_button, dialog_card, option_button};
 use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::{
     Sizable,
@@ -530,14 +530,23 @@ impl Editor {
         let title = choice.title();
         let current = choice.current(self);
         let label = choice.find(current).map_or(current, |(_, label)| label);
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
+        super::row()
+            .gap_3()
             .w_full()
-            .child(Self::label(title, cx))
             .child(
-                value_button(title, title, label.to_owned(), cx)
+                super::column()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(Self::label(title, cx))
+                    .child(div().truncate().child(label)),
+            )
+            .child(
+                action_button(title, cx)
+                    .label("Change")
+                    .accessibility_label(format!("Change {title}, currently {label}"))
+                    .w(px(104.))
+                    .flex_shrink_0()
                     .track_focus(&self.trigger_focus[choice as usize])
                     .disabled_style(self.saving, cx)
                     .on_click(cx.listener(move |this, _, window, cx| {

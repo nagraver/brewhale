@@ -77,13 +77,18 @@ impl Brewhale {
         } else {
             "Direct connection"
         };
-        let default_selector = div().w(px(246.)).flex_shrink_0().child(
-            value_button("default-route", "Unmatched traffic", label.into(), cx)
-                .disabled_style(self.busy.is_some(), cx)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_panel(Panel::Route(route.clone()), cx)
-                })),
-        );
+        let default_route = settings_header("Unmatched traffic", label, cx)
+            .h(px(50.))
+            .child(
+                settings_action("default-route", "Change route", cx)
+                    .accessibility_label(format!(
+                        "Change route for unmatched traffic, currently {label}"
+                    ))
+                    .disabled_style(self.busy.is_some(), cx)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_panel(Panel::Route(route.clone()), cx)
+                    })),
+            );
 
         let mut actions = vec!["direct", "proxy", "block"];
         for rule in &snapshot.rules {
@@ -280,30 +285,10 @@ impl Brewhale {
             .size_full()
             .gap_4()
             .child(
-                card(cx).mr(px(SCROLL_GUTTER)).py(px(16.)).child(
-                    row()
-                        .h(px(50.))
-                        .gap_4()
-                        .child(
-                            column()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_size(px(18.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("Unmatched traffic"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .text_color(colors.muted)
-                                        .child("Where connections go when no rule matches."),
-                                ),
-                        )
-                        .child(default_selector),
-                ),
+                card(cx)
+                    .mr(px(SCROLL_GUTTER))
+                    .py(px(16.))
+                    .child(default_route),
             )
             .child(toolbar)
             .child(list)
