@@ -62,6 +62,12 @@ pub struct Rule {
     pub action: String,
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct RuleEdit {
+    pub original: Rule,
+    pub replacement: Rule,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Preset {

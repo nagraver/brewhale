@@ -1,6 +1,7 @@
 use super::models::{Asset, Snapshot, SubscriptionDetails};
 use super::theme::{ButtonStateExt, CONTROL_RADIUS, DIALOG_RADIUS, palette};
 use super::{action_button, dialog_card, option_button};
+use brewhale::model::{Rule, RuleEdit};
 use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::{
     Sizable,
@@ -21,6 +22,10 @@ pub enum EditorKind {
     },
     Rule {
         route: String,
+    },
+    EditRule {
+        priority: usize,
+        original: Rule,
     },
     Preset,
     Dns {
@@ -146,7 +151,21 @@ impl Editor {
         let mut second = String::new();
         let mut interval = 43200_u64;
         let mut strategy = "UseIP".to_owned();
+        let mut rule_type = "suffix";
+        let mut route = "direct";
         match &kind {
+            EditorKind::Rule { route: action } => {
+                route = Choice::Route.find(action).map_or("direct", |(key, _)| key);
+            }
+            EditorKind::EditRule { original, .. } => {
+                value = original.value.clone();
+                rule_type = Choice::Match
+                    .find(&original.kind)
+                    .map_or("", |(key, _)| key);
+                route = Choice::Route
+                    .find(&original.action)
+                    .map_or("", |(key, _)| key);
+            }
             EditorKind::SubscriptionEdit { details, .. } => {
                 name = details.name.clone();
                 value = details.url.clone();
@@ -208,12 +227,6 @@ impl Editor {
         let interval_choice = Choice::Updates
             .find(&interval.to_string())
             .map_or("custom", |(key, _)| key);
-        let route = match &kind {
-            EditorKind::Rule { route } => {
-                Choice::Route.find(route).map_or("direct", |(key, _)| key)
-            }
-            _ => "direct",
-        };
         let strategy = Choice::Strategy
             .find(&strategy)
             .map_or("UseIP", |(key, _)| key);
@@ -235,7 +248,10 @@ impl Editor {
         }
         let first = if matches!(
             kind,
-            EditorKind::Rule { .. } | EditorKind::Dns { .. } | EditorKind::Geodata { .. }
+            EditorKind::Rule { .. }
+                | EditorKind::EditRule { .. }
+                | EditorKind::Dns { .. }
+                | EditorKind::Geodata { .. }
         ) {
             value.clone()
         } else {
@@ -251,7 +267,7 @@ impl Editor {
             second,
             interval: interval_input,
             interval_choice,
-            rule_type: "suffix",
+            rule_type,
             route,
             strategy,
             chooser: None,
@@ -317,11 +333,26 @@ impl Editor {
         snapshot.geodata.as_ref().and_then(|assets| assets.get(key))
     }
 
+    pub(super) fn rule_destination(&self) -> Option<(&'static str, &'static str)> {
+        matches!(
+            self.kind,
+            EditorKind::Rule { .. } | EditorKind::EditRule { .. }
+        )
+        .then_some((self.route, self.rule_type))
+    }
+
     fn valid(&self, cx: &App) -> bool {
         let value = self.value.read(cx).value();
         let name = self.name.read(cx).value();
         if value.trim().is_empty() {
             return false;
+        }
+        if let EditorKind::EditRule { original, .. } = &self.kind {
+            return !self.rule_type.is_empty()
+                && !self.route.is_empty()
+                && (original.kind != self.rule_type
+                    || original.action != self.route
+                    || original.value != value.trim());
         }
         if matches!(
             self.kind,
@@ -410,6 +441,24 @@ impl Editor {
                 value,
                 self.route.into(),
             ],
+            EditorKind::EditRule { priority, original } => {
+                let edit = RuleEdit {
+                    original: original.clone(),
+                    replacement: Rule {
+                        kind: self.rule_type.into(),
+                        value,
+                        action: self.route.into(),
+                    },
+                };
+                match serde_json::to_string(&edit) {
+                    Ok(json) => input = Some(json),
+                    Err(_) => {
+                        self.set_error("Could not prepare rule changes.".into(), cx);
+                        return;
+                    }
+                }
+                vec!["rule".into(), "edit".into(), priority.to_string()]
+            }
             EditorKind::Preset => vec![
                 "preset".into(),
                 "add".into(),
@@ -466,7 +515,7 @@ impl Editor {
         if self.saving {
             return;
         }
-        let directories = matches!(self.kind, EditorKind::Rule { .. });
+        let directories = self.rule_destination().is_some();
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories,
@@ -661,6 +710,7 @@ impl Render for Editor {
             EditorKind::SubscriptionAdd => "Add subscription",
             EditorKind::SubscriptionEdit { .. } => "Edit subscription",
             EditorKind::Rule { .. } => "Add routing rule",
+            EditorKind::EditRule { .. } => "Edit routing rule",
             EditorKind::Preset => "Add preset",
             EditorKind::Dns { .. } => "Edit DNS",
             EditorKind::Geodata { .. } => "Geodata sources",
@@ -702,7 +752,7 @@ impl Render for Editor {
                         cx,
                     ));
             }
-            EditorKind::Rule { .. } => {
+            EditorKind::Rule { .. } | EditorKind::EditRule { .. } => {
                 fields = fields
                     .child(self.choice_field(Choice::Match, cx))
                     .child(self.field("Value", &self.value, cx))

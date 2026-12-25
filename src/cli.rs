@@ -1,6 +1,6 @@
 use crate::{
     config, latency,
-    model::{AutoSelect, State, Subscription},
+    model::{AutoSelect, RuleEdit, State, Subscription},
     runtime, service, snapshot, sources,
     store::Store,
 };
@@ -141,6 +141,9 @@ enum RuleCommand {
         kind: String,
         value: String,
         action: String,
+    },
+    Edit {
+        index: usize,
     },
     Remove {
         index: usize,
@@ -835,6 +838,27 @@ fn run_operation(store: &Store, core: Option<&Path>, command: HelperCommand) -> 
                 if !candidate.rules.contains(&rule) {
                     candidate.rules.push(rule);
                 }
+            }
+            RuleCommand::Edit { index } => {
+                let edit: RuleEdit = serde_json::from_reader(io::stdin().lock().take(64 * 1024))
+                    .context("Invalid rule editor data")?;
+                // The visible priority is global and one-based, even in a filtered group.
+                let pos = index.checked_sub(1).context("Invalid rule index")?;
+                if before.rules.get(pos) != Some(&edit.original) {
+                    bail!("Rule changed or moved. Reopen the editor and try again.");
+                }
+                let replacement = edit.replacement;
+                let rule =
+                    config::make_rule(&replacement.kind, &replacement.value, &replacement.action)?;
+                if candidate
+                    .rules
+                    .iter()
+                    .enumerate()
+                    .any(|(i, other)| i != pos && other == &rule)
+                {
+                    bail!("This rule already exists.");
+                }
+                candidate.rules[pos] = rule;
             }
             RuleCommand::Remove { index } => {
                 if index == 0 || index > candidate.rules.len() {

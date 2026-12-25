@@ -44,13 +44,6 @@ pub struct SubscriptionDetails {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct RouteRule {
-    pub kind: String,
-    pub value: String,
-    pub action: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
 pub struct Preset {
     pub key: Option<String>,
     pub name: String,
@@ -125,7 +118,7 @@ pub struct Snapshot {
     pub default_route: String,
     pub nodes: Vec<Server>,
     pub subscriptions: Vec<Subscription>,
-    pub rules: Vec<RouteRule>,
+    pub rules: Vec<brewhale::model::Rule>,
     pub presets: Vec<Preset>,
     pub dns: BTreeMap<String, String>,
     #[serde(rename = "dnsRedacted")]

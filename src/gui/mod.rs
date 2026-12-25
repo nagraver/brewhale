@@ -17,7 +17,7 @@ use editor::{Editor, EditorEvent, EditorKind};
 use gpui_kit::assets::IconName as UiIcon;
 use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::{
-    button::{Button, ButtonVariants},
+    button::{Button, ButtonCustomVariant, ButtonVariants},
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
     scroll::ScrollableElement,
@@ -321,6 +321,9 @@ impl Brewhale {
                     match result {
                         Ok(_) => {
                             if close_editor && let Some(editor) = self.editor.take() {
+                                if let Some((action, kind)) = editor.read(cx).rule_destination() {
+                                    self.reveal_rule_group(action, kind);
+                                }
                                 editor.update(cx, |editor, cx| editor.clear_secrets(window, cx));
                                 window.focus(&self.focus, cx);
                             }
@@ -696,24 +699,27 @@ impl Brewhale {
         cx.notify();
     }
 
-    fn group_toggle(
+    fn group_header(
         &self,
         key: String,
         title: String,
-        summary: Option<String>,
+        items: &str,
         expanded: bool,
         cx: &mut Context<Self>,
-    ) -> Button {
-        control(SharedString::from(format!("toggle-{key}")), cx)
+    ) -> Div {
+        let verb = if expanded { "Hide" } else { "Show" };
+        let toggle = control(SharedString::from(format!("toggle-{key}")), cx)
             .accessibility_label(format!(
                 "{} {title}",
                 if expanded { "Collapse" } else { "Expand" }
             ))
             .flex_1()
             .min_w_0()
-            .h(px(44.))
+            .h(px(60.))
             .border_0()
-            .px_2()
+            .px(px(20.))
+            .cursor_pointer()
+            .custom(ButtonCustomVariant::new(cx).foreground(palette(cx).text))
             .justify_start()
             .child(
                 row()
@@ -727,20 +733,19 @@ impl Brewhale {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title),
                     )
-                    .when_some(summary, |d, text| {
-                        d.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(14.))
-                                .text_color(muted(cx))
-                                .child(text),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(14.))
+                            .text_color(muted(cx))
+                            .child(format!("{verb} {items}")),
+                    ),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.toggle_group(&key, cx);
-            }))
+            }));
+        row().flex_shrink_0().child(toggle)
     }
 
     fn presets(&self, s: &Snapshot, cx: &mut Context<Self>) -> AnyElement {

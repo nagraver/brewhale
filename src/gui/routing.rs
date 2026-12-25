@@ -3,7 +3,9 @@ use gpui_kit::component::tooltip::Tooltip;
 
 const MATCH_WIDTH: f32 = 156.;
 const PRIORITY_WIDTH: f32 = 76.;
-const REMOVE_WIDTH: f32 = 96.;
+const EDIT_WIDTH: f32 = 68.;
+const REMOVE_WIDTH: f32 = 92.;
+const ACTION_GAP: f32 = 4.;
 
 fn route_name(action: &str) -> &str {
     match action {
@@ -65,10 +67,23 @@ fn rule_columns(family: &'static str, cx: &App) -> Div {
                 .text_center()
                 .child("Priority"),
         )
-        .child(div().w(px(REMOVE_WIDTH)).flex_shrink_0())
+        .child(
+            div()
+                .w(px(EDIT_WIDTH + ACTION_GAP + REMOVE_WIDTH))
+                .flex_shrink_0(),
+        )
+}
+
+fn group_key(action: &str, family: &str) -> String {
+    format!("routing-type:{action}:{family}")
 }
 
 impl Brewhale {
+    pub(super) fn reveal_rule_group(&mut self, action: &str, kind: &str) {
+        self.routing_action = Some(action.to_owned());
+        self.collapsed.remove(&group_key(action, rule_family(kind)));
+    }
+
     pub(super) fn routing(&self, snapshot: &Snapshot, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let route = snapshot.default_route.clone();
@@ -175,25 +190,17 @@ impl Brewhale {
             if matching.is_empty() {
                 continue;
             }
-            let collapse_key = format!("routing-type:{active}:{family}");
+            let collapse_key = group_key(active, family);
             let expanded = !self.collapsed.contains(&collapse_key);
             let count = matching.len();
             let unit = if count == 1 { "rule" } else { "rules" };
-            let header = row()
-                .h(px(60.))
-                .flex_shrink_0()
-                .px(px(12.))
-                .child(self.group_toggle(
-                    collapse_key,
-                    family.into(),
-                    Some(if expanded {
-                        format!("{count} {unit}")
-                    } else {
-                        format!("Show {count} {unit}")
-                    }),
-                    expanded,
-                    cx,
-                ));
+            let header = self.group_header(
+                collapse_key,
+                family.into(),
+                &format!("{count} {unit}"),
+                expanded,
+                cx,
+            );
             let mut group = card(cx).p_0().gap_0().overflow_hidden().child(header);
             if !expanded {
                 list = list.child(group);
@@ -202,6 +209,8 @@ impl Brewhale {
             group = group.child(rule_columns(family, cx));
             for (index, rule) in matching {
                 let rule = rule.clone();
+                let original = rule.clone();
+                let priority = index + 1;
                 let full_value = rule.value.clone();
                 let message = format!("Remove {} {} → {}?", rule.kind, rule.value, rule.action);
                 group = group.child(
@@ -234,30 +243,59 @@ impl Brewhale {
                                 .text_center()
                                 .text_size(px(14.))
                                 .text_color(colors.muted)
-                                .child((index + 1).to_string()),
+                                .child(priority.to_string()),
                         )
                         .child(
-                            control(("remove-rule", index), cx)
-                                .label("Remove")
-                                .w(px(REMOVE_WIDTH))
-                                .disabled_style(self.busy.is_some(), cx)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.confirm(
-                                        "Remove rule".into(),
-                                        message.clone(),
-                                        Work::Command(
-                                            vec![
-                                                "rule-remove-match".into(),
-                                                "--".into(),
-                                                rule.kind.clone(),
-                                                rule.value.clone(),
-                                                rule.action.clone(),
-                                            ],
-                                            None,
-                                        ),
-                                        cx,
-                                    );
-                                })),
+                            row()
+                                .gap(px(ACTION_GAP))
+                                .flex_shrink_0()
+                                .child(
+                                    control(("edit-rule", index), cx)
+                                        .label("Edit")
+                                        .accessibility_label(format!(
+                                            "Edit rule {priority}, {}",
+                                            rule.value
+                                        ))
+                                        .w(px(EDIT_WIDTH))
+                                        .disabled_style(self.busy.is_some(), cx)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_editor(
+                                                EditorKind::EditRule {
+                                                    priority,
+                                                    original: original.clone(),
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    control(("remove-rule", index), cx)
+                                        .label("Remove")
+                                        .accessibility_label(format!(
+                                            "Remove rule {priority}, {}",
+                                            rule.value
+                                        ))
+                                        .w(px(REMOVE_WIDTH))
+                                        .disabled_style(self.busy.is_some(), cx)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.confirm(
+                                                "Remove rule".into(),
+                                                message.clone(),
+                                                Work::Command(
+                                                    vec![
+                                                        "rule-remove-match".into(),
+                                                        "--".into(),
+                                                        rule.kind.clone(),
+                                                        rule.value.clone(),
+                                                        rule.action.clone(),
+                                                    ],
+                                                    None,
+                                                ),
+                                                cx,
+                                            );
+                                        })),
+                                ),
                         ),
                 );
             }

@@ -1,5 +1,5 @@
 use super::*;
-use gpui_kit::component::button::ButtonCustomVariant;
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 
 const SERVER_PADDING: f32 = 20.;
 const SERVER_GAP: f32 = 10.;
@@ -26,6 +26,9 @@ impl Brewhale {
             .filter(|n| server.as_ref().is_none_or(|id| &n.id == id))
             .map(|n| n.id.clone())
             .collect();
+        if self.pending_ping.is_empty() {
+            return;
+        }
         for id in &self.pending_ping {
             self.latency.remove(id);
         }
@@ -253,29 +256,8 @@ impl Brewhale {
             .as_ref()
             .is_some_and(|(active, _)| active == &key);
         let toggle_key = collapse_key.clone();
-        let header = row()
-            .h(px(60.))
-            .flex_shrink_0()
-            .px(px(12.))
-            .gap_2()
-            .child(
-                self.group_toggle(
-                    collapse_key,
-                    sub.name.clone(),
-                    Some(
-                        if expanded {
-                            "Hide servers"
-                        } else {
-                            "Show servers"
-                        }
-                        .into(),
-                    ),
-                    expanded,
-                    cx,
-                )
-                .cursor_pointer()
-                .custom(ButtonCustomVariant::new(cx).foreground(colors.text)),
-            )
+        let header = self
+            .group_header(collapse_key, sub.name.clone(), "servers", expanded, cx)
             .child(
                 row()
                     // Keep the entire action strip independent, including disabled buttons.
@@ -284,7 +266,7 @@ impl Brewhale {
                     .cursor_default()
                     .flex_shrink_0()
                     .gap_1()
-                    .mr(px(SERVER_PADDING - 16.))
+                    .mr(px(SERVER_PADDING - 4.))
                     .p_1()
                     .rounded(px(CONTROL_RADIUS))
                     .bg(colors.element)
@@ -400,11 +382,10 @@ impl Brewhale {
         &self,
         key: &str,
         node: &models::Server,
-
         selected: bool,
         selection_disabled: bool,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> impl IntoElement {
         let colors = palette(cx);
         let id = node.id.clone();
         let secondary = if selection_disabled {
@@ -430,37 +411,50 @@ impl Brewhale {
             &node.security
         };
         let details = format!("{protocol} · {transport} · {security}");
-        let (ping_label, ping_tooltip) = match self.latency.get(&id) {
-            Some(result) => match &result.error {
-                Some(error) => (
-                    "Failed".into(),
-                    format!("{error}\nClick to check latency again"),
-                ),
-                None => (
-                    format!("{} ms", result.milliseconds),
-                    "Click to check latency again".into(),
-                ),
-            },
-            None if self.pending_ping.contains(&id) => {
-                ("Testing…".into(), "Checking server latency".into())
-            }
-            None => ("Ping".into(), "Check server latency".into()),
+        let latency = match self.latency.get(&id) {
+            Some(result) if result.error.is_some() => "Failed".into(),
+            Some(result) => format!("{} ms", result.milliseconds),
+            None if self.pending_ping.contains(&id) => "Testing…".into(),
+            None => String::new(),
         };
+        let name = row()
+            .flex_1()
+            .min_w_0()
+            .gap_2()
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_normal()
+                    .line_height(px(20.))
+                    .line_clamp(2)
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .child(node.name.clone()),
+            )
+            .child(div().w(px(18.)).flex_shrink_0().when(selected, |d| {
+                d.child(Icon::new(UiIcon::Check).size(px(18.)))
+            }));
+        let owner = cx.weak_entity();
+        let ping_disabled = self.busy.is_some() || self.ping_cancel.is_some();
         div()
-            .relative()
-            .h(px(64.))
+            .id(SharedString::from(format!("host-{key}-{id}")))
+            .h(px(56.))
             .flex_shrink_0()
             .border_t_1()
             .border_color(border(cx))
             .child(
                 control(SharedString::from(format!("server-{key}-{id}")), cx)
                     .accessibility_label(format!(
-                        "{} · {details}{}",
+                        "{} · {details}, {} {latency}",
                         node.name,
                         if selected {
-                            ", selected"
+                            "selected"
                         } else {
-                            ", select server"
+                            "select server"
                         }
                     ))
                     .w_full()
@@ -468,66 +462,57 @@ impl Brewhale {
                     .min_w_0()
                     .rounded(px(0.))
                     .border_0()
-                    .pl(px(SERVER_PADDING))
-                    .pr(px(SERVER_PADDING + PING_WIDTH + SERVER_GAP))
+                    .px(px(SERVER_PADDING))
                     .custom(ButtonCustomVariant::new(cx).foreground(colors.text))
                     .selected(selected)
                     .disabled_style(selection_disabled, cx)
                     .bg(colors.panel)
                     .when(!selection_disabled, |button| button.cursor_pointer())
                     .child(
-                        column()
+                        row()
                             .w_full()
                             .min_w_0()
-                            .gap_1()
-                            .child(
-                                row()
-                                    .gap_2()
-                                    .line_height(px(21.))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_weight(if selected {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .child(node.name.clone()),
-                                    )
-                                    .child(div().w(px(18.)).flex_shrink_0().when(selected, |d| {
-                                        d.child(Icon::new(UiIcon::Check).size(px(18.)))
-                                    })),
-                            )
+                            .gap(px(SERVER_GAP))
+                            .child(name)
                             .child(
                                 div()
-                                    .truncate()
-                                    .text_size(px(14.))
+                                    .w(relative(0.34))
+                                    .min_w(px(212.))
+                                    .flex_shrink_0()
+                                    .whitespace_normal()
+                                    .line_clamp(2)
                                     .line_height(px(18.))
+                                    .text_size(px(14.))
                                     .text_color(secondary)
                                     .child(details),
+                            )
+                            // Reserve space so a completed probe never shifts the row.
+                            .child(
+                                div()
+                                    .w(px(PING_WIDTH))
+                                    .flex_shrink_0()
+                                    .text_center()
+                                    .text_size(px(14.))
+                                    .text_color(secondary)
+                                    .child(latency),
                             ),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.select_server(&id, cx))),
             )
-            .child(
-                // A sibling, never a button inside the selection
-                // button: even a disabled Ping cannot select a row.
-                control(SharedString::from(format!("ping-{key}-{}", node.id)), cx)
-                    .absolute()
-                    .right(px(SERVER_PADDING))
-                    .top(px(11.))
-                    .label(ping_label.clone())
-                    .accessibility_label(format!("Ping {}: {ping_label}", node.name))
-                    .tooltip(ping_tooltip)
-                    .w(px(PING_WIDTH))
-                    .px_1()
-                    .disabled_style(self.busy.is_some() || self.ping_cancel.is_some(), cx)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.ping(ping_key.clone(), Some(ping_id.clone()), cx)
-                    })),
-            )
+            .context_menu(move |menu, _, _| {
+                let owner = owner.clone();
+                let key = ping_key.clone();
+                let server = ping_id.clone();
+                menu.min_w(px(160.)).item(
+                    PopupMenuItem::new("Ping")
+                        .disabled(ping_disabled)
+                        .on_click(move |_, _, cx| {
+                            let _ = owner.update(cx, |this, cx| {
+                                this.ping(key.clone(), Some(server.clone()), cx);
+                            });
+                        }),
+                )
+            })
     }
 
     pub(super) fn servers(&self, s: &Snapshot, cx: &mut Context<Self>) -> AnyElement {
