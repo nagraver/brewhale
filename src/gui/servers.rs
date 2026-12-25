@@ -2,11 +2,27 @@ use super::*;
 use gpui_kit::component::button::ButtonCustomVariant;
 
 const SERVER_PADDING: f32 = 20.;
-const SERVER_GAP: f32 = 12.;
-const PROTOCOL_WIDTH: f32 = 100.;
-const TRANSPORT_WIDTH: f32 = 104.;
-const SECURITY_WIDTH: f32 = 156.;
-const PING_WIDTH: f32 = 92.;
+const SERVER_GAP: f32 = 10.;
+const PING_WIDTH: f32 = 80.;
+
+// Header and rows must reserve exactly the same space for the name and Ping.
+#[derive(Clone, Copy)]
+struct ServerColumns {
+    protocol: f32,
+    transport: f32,
+    security: f32,
+}
+
+impl ServerColumns {
+    fn new(window: &Window) -> Self {
+        let scale = ((f32::from(window.viewport_size().width) - 900.) / 180.).clamp(0., 1.);
+        Self {
+            protocol: 92. + 8. * scale,
+            transport: 78. + 26. * scale,
+            security: 116. + 40. * scale,
+        }
+    }
+}
 
 fn server_field(value: impl Into<SharedString>, width: f32) -> Div {
     div()
@@ -226,7 +242,7 @@ impl Brewhale {
     fn server_toolbar(&self, cx: &mut Context<Self>) -> Div {
         toolbar(cx, heading("Subscriptions"))
             .child(
-                control("add-sub", cx)
+                action_button("add-sub", cx)
                     .label("Add subscription")
                     .icon(UiIcon::Plus)
                     .disabled_style(self.busy.is_some(), cx)
@@ -235,7 +251,7 @@ impl Brewhale {
                     })),
             )
             .child(
-                control("find-server", cx)
+                action_button("find-server", cx)
                     .w(px(40.))
                     .icon(if self.search_open {
                         UiIcon::Close
@@ -286,17 +302,28 @@ impl Brewhale {
             .flex_shrink_0()
             .px(px(12.))
             .gap_2()
-            .child(self.group_toggle(collapse_key, sub.name.clone(), expanded, cx))
+            .child(self.group_toggle(
+                collapse_key,
+                sub.name.clone(),
+                (!expanded).then(|| "Show servers".into()),
+                expanded,
+                cx,
+            ))
             .child(
                 row()
                     .flex_shrink_0()
-                    .gap(px(SERVER_GAP))
-                    .pr(px(SERVER_PADDING - 12.))
+                    .gap_1()
+                    .mr(px(SERVER_PADDING - 16.))
+                    .p_1()
+                    .rounded(px(CONTROL_RADIUS))
+                    .bg(colors.element)
                     .child(
                         control(SharedString::from(format!("manage-{key}")), cx)
                             .label("Manage")
                             .accessibility_label(format!("Manage subscription {}", sub.name))
                             .w(px(100.))
+                            .h(px(36.))
+                            .rounded(px(8.))
                             .disabled_style(self.busy.is_some(), cx)
                             .on_click(cx.listener({
                                 let key = key.clone();
@@ -315,7 +342,9 @@ impl Brewhale {
                             ),
                             cx,
                         )
-                        .w(px(94.)),
+                        .w(px(94.))
+                        .h(px(36.))
+                        .rounded(px(8.)),
                     )
                     .child(
                         control(SharedString::from(format!("ping-sub-{key}")), cx)
@@ -326,6 +355,8 @@ impl Brewhale {
                                 sub.name
                             ))
                             .w(px(PING_WIDTH))
+                            .h(px(36.))
+                            .rounded(px(8.))
                             .disabled_style(
                                 !checking
                                     && (self.busy.is_some()
@@ -349,42 +380,42 @@ impl Brewhale {
             .gap_0()
             .overflow_hidden()
             .child(header);
-        let visible: Vec<_> = Field::ALL
-            .iter()
-            .copied()
-            .filter(|field| self.subscription_display.enabled(*field))
-            .filter_map(|field| subscription_info::value(field, sub).map(|value| (field, value)))
-            .collect();
-        for fields in visible.chunks(4) {
-            let mut info = row().px(px(SERVER_PADDING)).gap_4().pb_3().flex_shrink_0();
-            for (field, value) in fields {
-                let text = match field {
-                    Field::Updated => updated_label(sub.updated),
-                    Field::ServerCount => sub.nodes.len().to_string(),
-                    _ => value.chars().take(180).collect(),
-                };
-                let label = match field {
-                    Field::ServerCount => "Servers",
-                    Field::Updated => "Updated",
-                    _ => field.label(),
-                };
-                info = info.child(
-                    column()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .when(*field == Field::Traffic, |d| d.flex_basis(px(120.)))
-                        .when(*field == Field::Expiry, |d| d.flex_basis(px(134.)))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(colors.muted)
-                                .truncate()
-                                .child(label),
-                        )
-                        .child(div().text_size(px(14.)).truncate().child(text)),
-                );
+        let mut info = row()
+            .flex_wrap()
+            .gap_x_5()
+            .gap_y_2()
+            .px(px(SERVER_PADDING))
+            .pb_3()
+            .flex_shrink_0()
+            .text_size(px(14.));
+        let mut has_info = false;
+        for field in Field::ALL {
+            if !self.subscription_display.enabled(field) {
+                continue;
             }
+            let Some(value) = subscription_info::value(field, sub) else {
+                continue;
+            };
+            let (label, text) = match field {
+                Field::Updated => ("Updated", updated_label(sub.updated)),
+                Field::ServerCount => ("Servers", sub.nodes.len().to_string()),
+                _ => (
+                    field.label(),
+                    value.split_whitespace().collect::<Vec<_>>().join(" "),
+                ),
+            };
+            has_info = true;
+            info = info.child(
+                row()
+                    .gap_2()
+                    .min_w_0()
+                    .max_w_full()
+                    .flex_shrink_0()
+                    .child(div().text_color(colors.muted).flex_shrink_0().child(label))
+                    .child(div().min_w_0().truncate().child(text)),
+            );
+        }
+        if has_info {
             group = group.child(info);
         }
         group
@@ -394,6 +425,7 @@ impl Brewhale {
         &self,
         key: &str,
         node: &models::Server,
+        columns: ServerColumns,
         selected: bool,
         selection_disabled: bool,
         cx: &mut Context<Self>,
@@ -483,22 +515,24 @@ impl Brewhale {
                                 div()
                                     .flex_1()
                                     .min_w_0()
+                                    .overflow_hidden()
                                     .whitespace_normal()
+                                    .line_height(px(21.))
                                     .line_clamp(2)
                                     .child(node.name.clone()),
                             )
                             .child(
-                                server_field(protocol, PROTOCOL_WIDTH)
+                                server_field(protocol, columns.protocol)
                                     .text_size(px(14.))
                                     .text_color(secondary),
                             )
                             .child(
-                                server_field(transport.to_owned(), TRANSPORT_WIDTH)
+                                server_field(transport.to_owned(), columns.transport)
                                     .text_size(px(14.))
                                     .text_color(secondary),
                             )
                             .child(
-                                server_field(security.to_owned(), SECURITY_WIDTH)
+                                server_field(security.to_owned(), columns.security)
                                     .text_size(px(14.))
                                     .text_color(secondary),
                             ),
@@ -516,6 +550,7 @@ impl Brewhale {
                     .accessibility_label(format!("Ping {}: {ping_label}", node.name))
                     .tooltip(ping_tooltip)
                     .w(px(PING_WIDTH))
+                    .px_1()
                     .custom(
                         ButtonCustomVariant::new(cx)
                             .foreground(if selected {
@@ -545,7 +580,13 @@ impl Brewhale {
             )
     }
 
-    pub(super) fn servers(&self, s: &Snapshot, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn servers(
+        &self,
+        s: &Snapshot,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let columns = ServerColumns::new(window);
         let colors = palette(cx);
         let choice = s.displayed_selection();
         let selection_disabled =
@@ -589,15 +630,16 @@ impl Brewhale {
                         .text_size(px(13.))
                         .text_color(colors.muted)
                         .child(div().flex_1().min_w_0().child("Server"))
-                        .child(server_field("Protocol", PROTOCOL_WIDTH))
-                        .child(server_field("Transport", TRANSPORT_WIDTH))
-                        .child(server_field("Security", SECURITY_WIDTH))
+                        .child(server_field("Protocol", columns.protocol))
+                        .child(server_field("Transport", columns.transport))
+                        .child(server_field("Security", columns.security))
                         .child(server_field("Latency", PING_WIDTH).text_center()),
                 );
                 for node in matching {
                     group = group.child(self.server_row(
                         &key,
                         node,
+                        columns,
                         node.id == choice,
                         selection_disabled,
                         cx,

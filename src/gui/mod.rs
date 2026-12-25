@@ -695,6 +695,7 @@ impl Brewhale {
         &self,
         key: String,
         title: String,
+        summary: Option<String>,
         expanded: bool,
         cx: &mut Context<Self>,
     ) -> Button {
@@ -706,15 +707,30 @@ impl Brewhale {
             .flex_1()
             .min_w_0()
             .h(px(44.))
+            .border_0()
             .px_2()
             .justify_start()
             .child(
-                div()
+                row()
+                    .gap_3()
                     .w_full()
                     .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .when_some(summary, |d, text| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(14.))
+                                .text_color(muted(cx))
+                                .child(text),
+                        )
+                    }),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.collapsed.remove(&key) {
@@ -764,12 +780,17 @@ impl Brewhale {
                             .disabled_style(self.busy.is_some(), cx),
                         )
                         .child(
-                            column().flex_1().gap_1().child(preset.name.clone()).child(
-                                div()
-                                    .text_size(px(14.))
-                                    .text_color(muted(cx))
-                                    .child(format!("{} rules", preset.count)),
-                            ),
+                            column()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(div().truncate().child(preset.name.clone()))
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .text_color(muted(cx))
+                                        .child(format!("{} rules", preset.count)),
+                                ),
                         )
                         .child(self.button(
                             ("preset-rules", index),
@@ -827,11 +848,10 @@ impl Brewhale {
             .gap_4()
             .size_full()
             .child(
-                row()
-                    .mr(px(SCROLL_GUTTER))
-                    .gap_2()
+                toolbar(cx, heading("Presets"))
                     .child(
-                        control("add-preset", cx)
+                        action_button("add-preset", cx)
+                            .icon(UiIcon::Plus)
                             .label("Add preset")
                             .disabled_style(self.busy.is_some(), cx)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -849,7 +869,19 @@ impl Brewhale {
             .into_any_element()
     }
     fn dns_settings(&self, s: &Snapshot, cx: &mut Context<Self>) -> Div {
-        let mut info = card(cx).child(heading("DNS"));
+        let mut info = card(cx).child(
+            settings_header("DNS", "System DNS is restored on disconnect.", cx).child(
+                action_button("edit-dns", cx)
+                    .label("Edit DNS")
+                    .w(px(184.))
+                    .disabled_style(self.busy.is_some(), cx)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(snapshot) = this.snapshot.clone() {
+                            this.open_editor(EditorKind::Dns { snapshot }, window, cx)
+                        }
+                    })),
+            ),
+        );
         for (label, key, default) in [
             ("Direct traffic", "direct", "https://1.1.1.1/dns-query"),
             ("VPN traffic", "proxy", "https://1.1.1.1/dns-query"),
@@ -881,26 +913,7 @@ impl Brewhale {
                     ),
             );
         }
-        info.child(
-            row()
-                .gap_3()
-                .child(
-                    control("edit-dns", cx)
-                        .label("Edit DNS…")
-                        .disabled_style(self.busy.is_some(), cx)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if let Some(snapshot) = this.snapshot.clone() {
-                                this.open_editor(EditorKind::Dns { snapshot }, window, cx)
-                            }
-                        })),
-                )
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .text_color(muted(cx))
-                        .child("System DNS is restored when you disconnect."),
-                ),
-        )
+        info
     }
 
     fn settings(&self, s: &Snapshot, cx: &mut Context<Self>) -> AnyElement {
@@ -915,29 +928,14 @@ impl Brewhale {
             .map(|theme| theme.name.clone())
             .unwrap_or_default();
         let appearance = card(cx)
-            .child(heading("Appearance"))
             .child(
-                row()
-                    .gap_3()
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            value_button("choose-theme", "Theme", theme_name, cx)
-                                .disabled_style(self.busy.is_some(), cx)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.open_panel(Panel::Themes, cx)
-                                    }),
-                                ),
-                        ),
-                    )
-                    .child(
-                        control("import-theme", cx)
-                            .label("Import theme…")
-                            .disabled_style(self.busy.is_some(), cx)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.import_theme(window, cx)),
-                            ),
-                    ),
+                settings_header("Appearance", theme_name, cx).child(
+                    action_button("choose-theme", cx)
+                        .label("Change theme")
+                        .w(px(184.))
+                        .disabled_style(self.busy.is_some(), cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.open_panel(Panel::Themes, cx))),
+                ),
             )
             .when_some(self.themes.warning.clone(), |d, warning| {
                 d.child(
@@ -947,45 +945,107 @@ impl Brewhale {
                         .child(warning),
                 )
             });
-        column().gap_4().id("settings-scroll").size_full().pr(px(SCROLL_GUTTER)).overflow_y_scrollbar()
-            .child(appearance)
-            .child(card(cx).child(heading("Subscription information"))
-                .child(div().text_size(px(14.)).text_color(colors.muted)
-                    .child("Choose what appears on Servers. Manage shows all available details."))
-                .child(row().child(control("subscription-display-settings", cx).label("Choose visible fields…")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_panel(Panel::DisplayOptions(None), cx);
-                    })))))
-            .child(self.dns_settings(s, cx))
-            .child(card(cx).child(heading("Application")).child(format!("Brewhale {}", s.version))
-                .child(div().text_size(px(14.)).text_color(colors.muted).child(s.home.clone()))
-                .child(row().child(control("open-profile", cx).label("Open profile folder")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        match url::Url::from_directory_path(&home) {
-                            Ok(url) => cx.open_url(url.as_str()),
-                            Err(()) => {
-                                this.error = Some("The profile folder path is not absolute.".into());
-                                cx.notify();
-                            }
+        let subscriptions = settings_header(
+            "Subscription information",
+            "Choose which details appear on Servers.",
+            cx,
+        )
+        .child(
+            action_button("subscription-display-settings", cx)
+                .label("Choose fields")
+                .w(px(184.))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_panel(Panel::DisplayOptions(None), cx);
+                })),
+        );
+        let application = settings_header(
+            "Application",
+            format!("Brewhale {} · {}", s.version, s.home),
+            cx,
+        )
+        .child(
+            action_button("open-profile", cx)
+                .label("Open profile folder")
+                .w(px(184.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    match url::Url::from_directory_path(&home) {
+                        Ok(url) => cx.open_url(url.as_str()),
+                        Err(()) => {
+                            this.error = Some("The profile folder path is not absolute.".into());
+                            cx.notify();
                         }
-                    })))))
-            .child(card(cx).child(heading("GeoIP / GeoSite"))
-                .child(div().text_size(px(14.)).text_color(colors.muted).child(format!("GeoIP: {}    GeoSite: {}",
-                    if s.geodata.as_ref().is_some_and(|g| g.contains_key("geoip")) { "Installed" } else { "Not installed" },
-                    if s.geodata.as_ref().is_some_and(|g| g.contains_key("geosite")) { "Installed" } else { "Not installed" })))
-                .child(row().gap_2()
-                    .child(self.button("update-geodata", "Update databases", Work::Command(vec!["geodata".into(), "update".into()], None), cx))
-                    .child(control("edit-geodata", cx).label("Configure sources").disabled_style(self.busy.is_some(), cx)
-                        .on_click(cx.listener(move |this, _, window, cx| this.open_editor(EditorKind::Geodata { snapshot: snapshot.clone() }, window, cx))))))
-            .child(card(cx).child(heading("System service"))
-                .child(div().text_size(px(14.)).text_color(colors.muted).child(if s.tun.installed.unwrap_or(false) {
-                    "The VPN keeps running when this window is closed."
-                } else { "The system helper will be installed when you connect." }))
-                .child(row().gap_2()
-                    .child(self.button("install-service", "Install helper", Work::Tunnel("install".into()), cx).disabled_style(s.tun.active() || self.busy.is_some(), cx))
-                    .child(self.button("recover-dns", "Recover DNS", Work::Tunnel("recover".into()), cx).disabled_style(s.tun.active() || self.busy.is_some(), cx))
-                    .child(control("uninstall", cx).label("Uninstall service").text_color(colors.error).disabled_style(self.busy.is_some(), cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.confirm("Uninstall service".into(), "Disconnect the VPN and remove its system service? Your profile will be kept.".into(), Work::Tunnel("uninstall".into()), cx))))))
+                    }
+                })),
+        );
+        let asset_status = |key: &str| {
+            if s.geodata.as_ref().is_some_and(|g| g.contains_key(key)) {
+                "Installed"
+            } else {
+                "Not installed"
+            }
+        };
+        let geodata = settings_header(
+            "GeoIP / GeoSite",
+            format!(
+                "GeoIP {} · GeoSite {}",
+                asset_status("geoip"),
+                asset_status("geosite")
+            ),
+            cx,
+        )
+        .child(
+            self.button(
+                "update-geodata",
+                "Update",
+                Work::Command(vec!["geodata".into(), "update".into()], None),
+                cx,
+            )
+            .map(|b| action_style(b, cx)),
+        )
+        .child(
+            action_button("edit-geodata", cx)
+                .label("Configure sources")
+                .w(px(184.))
+                .disabled_style(self.busy.is_some(), cx)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_editor(
+                        EditorKind::Geodata {
+                            snapshot: snapshot.clone(),
+                        },
+                        window,
+                        cx,
+                    )
+                })),
+        );
+        let locked = s.tun.active() || self.busy.is_some();
+        let service = card(cx)
+            .child(settings_header("System service", if s.tun.installed.unwrap_or(false) {
+                "The VPN keeps running when this window is closed."
+            } else { "The system helper will be installed when you connect." }, cx))
+            .child(row().gap_2()
+                .child(self.button("install-service", "Install helper", Work::Tunnel("install".into()), cx)
+                    .map(|b| action_style(b, cx)).disabled_style(locked, cx))
+                .child(self.button("recover-dns", "Recover DNS", Work::Tunnel("recover".into()), cx)
+                    .map(|b| action_style(b, cx)).disabled_style(locked, cx))
+                .child(action_button("uninstall", cx).label("Uninstall service").text_color(colors.error)
+                    .disabled_style(self.busy.is_some(), cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.confirm(
+                        "Uninstall service".into(),
+                        "Disconnect the VPN and remove its system service? Your profile will be kept.".into(),
+                        Work::Tunnel("uninstall".into()), cx,
+                    )))));
+        column()
+            .gap_3()
+            .id("settings-scroll")
+            .size_full()
+            .pr(px(SCROLL_GUTTER))
+            .overflow_y_scrollbar()
+            .child(appearance)
+            .child(card(cx).child(subscriptions))
+            .child(self.dns_settings(s, cx))
+            .child(card(cx).child(application))
+            .child(card(cx).child(geodata))
+            .child(service)
             .into_any_element()
     }
 }
@@ -1027,14 +1087,42 @@ fn column() -> Div {
 fn row() -> Div {
     div().flex().items_center()
 }
+fn settings_header(title: &'static str, subtitle: impl Into<SharedString>, cx: &App) -> Div {
+    row().gap_3().child(
+        column()
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            .child(heading(title))
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(14.))
+                    .text_color(muted(cx))
+                    .child(subtitle.into()),
+            ),
+    )
+}
+
+fn action_button(id: impl Into<ElementId>, cx: &App) -> Button {
+    action_style(control(id, cx), cx)
+}
+
+fn action_style(button: Button, cx: &App) -> Button {
+    button
+        .bg(palette(cx).surface)
+        .border_1()
+        .border_color(palette(cx).border)
+}
+
 fn toolbar(cx: &App, section: impl IntoElement) -> Div {
     row()
         .mr(px(SCROLL_GUTTER))
-        .h(px(40.))
+        .h(px(44.))
         .flex_shrink_0()
         .gap_2()
-        .child(section)
-        .child(div().w(px(1.)).h(px(20.)).mx_1().bg(palette(cx).border))
+        .child(div().flex_shrink_0().mr_2().child(section))
+        .bg(palette(cx).background)
 }
 fn card(cx: &App) -> Div {
     column()
@@ -1092,7 +1180,7 @@ impl Render for Brewhale {
         }
         let content = if let Some(s) = &self.snapshot {
             match self.page {
-                Page::Servers => self.servers(s, cx),
+                Page::Servers => self.servers(s, window, cx),
                 Page::Routing => self.routing(s, cx),
                 Page::Presets => self.presets(s, cx),
                 Page::Settings => self.settings(s, cx),
@@ -1297,11 +1385,12 @@ impl Render for Brewhale {
 }
 impl Brewhale {
     fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if let Some(editor) = self.editor.clone() {
+            // The editor knows which pending operations can still be cancelled.
+            editor.update(cx, |editor, cx| editor.dismiss(window, cx));
             return;
         }
-        if let Some(editor) = self.editor.clone() {
-            editor.update(cx, |editor, cx| editor.dismiss(window, cx));
+        if self.busy.is_some() {
             return;
         }
         if let Some(panel) = self.panel.take() {

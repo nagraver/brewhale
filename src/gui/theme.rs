@@ -186,6 +186,7 @@ impl ButtonStateExt for Button {
 
 #[derive(Clone)]
 pub struct ThemeChoice {
+    pub family: String,
     pub id: String,
     pub name: String,
 }
@@ -218,6 +219,7 @@ impl ThemeCatalog {
             entries: vec![
                 Entry {
                     choice: ThemeChoice {
+                        family: "Built-in".into(),
                         id: DARK_ID.into(),
                         name: "Brewhale Dark".into(),
                     },
@@ -226,6 +228,7 @@ impl ThemeCatalog {
                 },
                 Entry {
                     choice: ThemeChoice {
+                        family: "Built-in".into(),
                         id: LIGHT_ID.into(),
                         name: "Brewhale Light".into(),
                     },
@@ -335,6 +338,12 @@ impl ThemeCatalog {
         self.warning = None;
         self.apply(cx);
         Ok(())
+    }
+
+    pub fn families(&self) -> impl Iterator<Item = &[ThemeChoice]> {
+        // Choices are inserted in file order. Equal display names may refer to different files.
+        self.choices
+            .chunk_by(|a, b| family_hash(&a.id) == family_hash(&b.id))
     }
 
     pub fn removal_count(&self, id: &str) -> Option<usize> {
@@ -557,6 +566,7 @@ fn parse_family(bytes: &[u8]) -> Result<Vec<Entry>, String> {
             colors.hover = colors.panel.blend(colors.button_hover.opacity(0.28));
             Ok(Entry {
                 choice: ThemeChoice {
+                    family: family.name.trim().to_owned(),
                     id: format!("local:{hash}:{index}"),
                     name: theme.name.trim().into(),
                 },

@@ -102,7 +102,12 @@ impl Brewhale {
                     .find(|action| snapshot.rules.iter().any(|rule| rule.action == *action))
                     .unwrap_or("direct")
             });
-        let mut tabs = row().gap_1().flex_shrink_0();
+        let mut tabs = row()
+            .gap_1()
+            .p_1()
+            .rounded(px(CONTROL_RADIUS))
+            .bg(colors.element)
+            .flex_shrink_0();
         for action in &actions {
             let count = snapshot
                 .rules
@@ -115,7 +120,9 @@ impl Brewhale {
                 control(SharedString::from(format!("routing-tab-{action}")), cx)
                     .accessibility_label(format!("{} rules: {count}", route_name(&action)))
                     .label(format!("{}  {count}", route_name(&action)))
-                    .w(px(112.))
+                    .min_w(px(104.))
+                    .h(px(36.))
+                    .rounded(px(8.))
                     .selected_style(selected, cx)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.routing_action = Some(action.clone());
@@ -125,7 +132,7 @@ impl Brewhale {
         }
         let add_route = active.to_owned();
         let toolbar = toolbar(cx, tabs).child(
-            control("add-rule", cx)
+            action_button("add-rule", cx)
                 .label("Add rule")
                 .icon(UiIcon::Plus)
                 .disabled_style(self.busy.is_some(), cx)
@@ -139,12 +146,7 @@ impl Brewhale {
                     );
                 })),
         );
-        let destination = match active {
-            "direct" => "Bypass VPN",
-            "proxy" => "Through VPN",
-            "block" => "Blocked",
-            other => other,
-        };
+
         let rules: Vec<_> = snapshot
             .rules
             .iter()
@@ -176,16 +178,17 @@ impl Brewhale {
                 .h(px(60.))
                 .flex_shrink_0()
                 .px(px(12.))
-                .gap_2()
-                .child(self.group_toggle(collapse_key, family.into(), expanded, cx))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .pr_2()
-                        .text_size(px(14.))
-                        .text_color(colors.muted)
-                        .child(format!("{destination}  ·  {count} {unit}")),
-                );
+                .child(self.group_toggle(
+                    collapse_key,
+                    family.into(),
+                    Some(if expanded {
+                        format!("{count} {unit}")
+                    } else {
+                        format!("Show {count} {unit}")
+                    }),
+                    expanded,
+                    cx,
+                ));
             let mut group = card(cx).p_0().gap_0().overflow_hidden().child(header);
             if !expanded {
                 list = list.child(group);
@@ -288,7 +291,8 @@ impl Brewhale {
                                 .gap_1()
                                 .child(
                                     div()
-                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_size(px(18.))
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .child("Unmatched traffic"),
                                 )
                                 .child(

@@ -60,7 +60,7 @@ pub(super) fn value_button(
                     div()
                         .text_size(px(14.))
                         .text_color(colors.muted)
-                        .child("Change…"),
+                        .child("Change"),
                 ),
         )
 }
@@ -119,7 +119,8 @@ impl Brewhale {
     }
 
     fn panel_close(&self, label: &'static str, cx: &mut Context<Self>) -> Button {
-        control("close-panel", cx)
+        action_button("close-panel", cx)
+            .min_w(px(96.))
             .label(label)
             .disabled_style(self.busy.is_some(), cx)
             .on_click(cx.listener(|this, _, window, cx| this.dismiss_overlay(window, cx)))
@@ -183,8 +184,8 @@ impl Brewhale {
             .flex_shrink_0()
             .gap_2()
             .child(
-                control("edit-subscription", cx)
-                    .label("Edit subscription…")
+                action_button("edit-subscription", cx)
+                    .label("Edit subscription")
                     .disabled_style(disabled, cx)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.dismiss_overlay(window, cx);
@@ -197,7 +198,7 @@ impl Brewhale {
                     })),
             )
             .child(
-                control("copy-subscription", cx)
+                action_button("copy-subscription", cx)
                     .label(if copied { "Copied" } else { "Copy link" })
                     .accessibility_label("Copy subscription link")
                     .w(px(118.))
@@ -207,8 +208,8 @@ impl Brewhale {
                     })),
             )
             .child(
-                control("subscription-display-options", cx)
-                    .label("Display options…")
+                action_button("subscription-display-options", cx)
+                    .label("Display options")
                     .disabled_style(disabled, cx)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_panel(Panel::DisplayOptions(Some(display_key.clone())), cx)
@@ -219,8 +220,8 @@ impl Brewhale {
             .pt_1()
             .justify_between()
             .child(
-                control("remove-subscription", cx)
-                    .label("Remove subscription…")
+                action_button("remove-subscription", cx)
+                    .label("Remove subscription")
                     .text_color(palette(cx).error)
                     .disabled_style(disabled, cx)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -327,36 +328,37 @@ impl Brewhale {
             .id("theme-options")
             .min_h_0()
             .flex_shrink_1()
+            .mr(px(-SCROLL_GUTTER))
             .pr(px(SCROLL_GUTTER))
             .overflow_y_scrollbar();
-        for (i, theme) in self.themes.choices.iter().enumerate() {
-            let id = theme.id.clone();
-            let selected = id == self.themes.selected;
-            let select = option_button(("theme", i), theme.name.clone(), selected, cx).on_click(
-                cx.listener(move |this, _, window, cx| {
-                    this.dismiss_overlay(window, cx);
-                    if !selected && let Err(error) = this.themes.select(&id, cx) {
-                        this.error = Some(error);
-                    }
-                    cx.notify();
-                }),
-            );
-            let mut item = row()
-                .gap_2()
+        for (index, family) in self.themes.families().enumerate() {
+            let first = &family[0];
+            let mut header = row()
+                .gap_3()
+                .min_h(px(32.))
                 .flex_shrink_0()
-                .child(div().flex_1().min_w_0().child(select));
-            if let Some(count) = self.themes.removal_count(&theme.id) {
-                let id = theme.id.clone();
-                let name = theme.name.clone();
-                item = item.child(
-                    control(("remove-theme", i), cx)
-                        .label(if count > 1 {
-                            "Remove set…"
-                        } else {
-                            "Remove…"
-                        })
-                        .accessibility_label(format!("Remove {name}"))
+                .when(index > 0, |d| {
+                    d.mt_2().pt_3().border_t_1().border_color(border(cx))
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(muted(cx))
+                        .child(first.family.clone()),
+                );
+            if let Some(count) = self.themes.removal_count(&first.id) {
+                let id = first.id.clone();
+                let name = first.family.clone();
+                header = header.child(
+                    action_button(("remove-theme", index), cx)
+                        .label(if count > 1 { "Remove set" } else { "Remove" })
+                        .h(px(36.))
                         .text_color(palette(cx).error)
+                        .accessibility_label(format!("Remove {name}"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_panel(
                                 Panel::RemoveTheme {
@@ -369,14 +371,44 @@ impl Brewhale {
                         })),
                 );
             }
-            themes = themes.child(item);
+            themes = themes.child(header);
+            for theme in family {
+                let id = theme.id.clone();
+                let selected = id == self.themes.selected;
+                themes = themes.child(
+                    option_button(
+                        SharedString::from(format!("theme-{id}")),
+                        theme.name.clone(),
+                        selected,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.dismiss_overlay(window, cx);
+                        if !selected && let Err(error) = this.themes.select(&id, cx) {
+                            this.error = Some(error);
+                        }
+                        cx.notify();
+                    })),
+                );
+            }
         }
         dialog_card("theme-dialog", "Theme", 560., window, cx)
             .child(themes)
             .child(
                 row()
                     .flex_shrink_0()
-                    .justify_end()
+                    .justify_between()
+                    .pt_4()
+                    .border_t_1()
+                    .border_color(border(cx))
+                    .child(
+                        action_button("import-theme", cx)
+                            .label("Import theme")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dismiss_overlay(window, cx);
+                                this.import_theme(window, cx)
+                            })),
+                    )
                     .child(self.panel_close("Done", cx)),
             )
             .into_any_element()
@@ -393,7 +425,7 @@ impl Brewhale {
         let message = if count == 1 {
             format!("Remove “{name}” from Brewhale?")
         } else {
-            format!("Remove all {count} themes from the imported file containing “{name}”?")
+            format!("Remove all {count} themes in “{name}”?")
         };
         let id = id.to_owned();
         let remove = control("confirm-remove-theme", cx)

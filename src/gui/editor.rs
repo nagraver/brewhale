@@ -613,7 +613,7 @@ impl Editor {
             .child(options)
             .child(
                 div().flex().flex_shrink_0().justify_end().child(
-                    super::control("cancel-choice", cx)
+                    super::action_button("cancel-choice", cx)
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, window, cx| this.close_choice(window, cx))),
                 ),

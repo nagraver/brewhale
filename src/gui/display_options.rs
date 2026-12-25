@@ -85,7 +85,7 @@ impl Brewhale {
                             .child(format!("{visible} of {} fields shown", Field::ALL.len())),
                     )
                     .child(
-                        control("show-all-subscription-fields", cx)
+                        action_button("show-all-subscription-fields", cx)
                             .label("Show all")
                             .disabled_style(visible == Field::ALL.len(), cx)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -97,7 +97,7 @@ impl Brewhale {
                             })),
                     )
                     .child(
-                        control("hide-all-subscription-fields", cx)
+                        action_button("hide-all-subscription-fields", cx)
                             .label("Hide all")
                             .disabled_style(visible == 0, cx)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -130,7 +130,7 @@ impl Brewhale {
             })
             .child(
                 row().flex_shrink_0().justify_end().child(
-                    control("close-display-options", cx)
+                    action_button("close-display-options", cx)
                         .label("Done")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.dismiss_overlay(window, cx);
