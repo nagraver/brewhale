@@ -20,6 +20,27 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+/// Only static, user-facing diagnostics may cross the privileged worker boundary.
+/// The underlying error may contain a URL, a profile path or engine output.
+#[derive(Debug)]
+pub(crate) struct Diagnostic(pub &'static str);
+
+impl std::fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+fn connection_step<T>(result: Result<T>, fallback: &'static str) -> Result<T> {
+    result.map_err(|error| {
+        if error.is::<Diagnostic>() {
+            error
+        } else {
+            error.context(Diagnostic(fallback))
+        }
+    })
+}
+
 trait Engine {
     fn start(&mut self, config: &Value) -> Result<()>;
     fn stop(&mut self) -> Result<()>;
@@ -453,17 +474,6 @@ pub enum ConnectionState {
     Stopping,
     Failed,
 }
-fn terminal_state(
-    operation_failed: bool,
-    cleanup_failed: bool,
-    cancelled: bool,
-) -> ConnectionState {
-    if !cleanup_failed && (!operation_failed || cancelled) {
-        ConnectionState::Stopped
-    } else {
-        ConnectionState::Failed
-    }
-}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Status {
     pub connection_state: ConnectionState,
@@ -482,6 +492,43 @@ pub struct Status {
     pub operation_error: Option<String>,
 }
 impl Status {
+    fn finish(
+        &mut self,
+        result: &Result<()>,
+        stop_failed: bool,
+        dns_pending: bool,
+        cancelled: bool,
+    ) {
+        self.core_pid = None;
+        self.server = None;
+        let mut messages = Vec::new();
+        if let Err(error) = result
+            && !cancelled
+        {
+            messages.push(
+                error
+                    .downcast_ref::<Diagnostic>()
+                    .map_or("The VPN worker stopped unexpectedly.", |diagnostic| {
+                        diagnostic.0
+                    }),
+            );
+        }
+        if stop_failed {
+            messages.push("VPN shutdown is incomplete. Click Disconnect.");
+        }
+        if dns_pending {
+            messages
+                .push("DNS recovery is pending. Use Settings > Recover DNS after disconnecting.");
+        }
+        self.error = (!messages.is_empty()).then(|| messages.join(" "));
+        self.connection_state = if stop_failed || dns_pending {
+            ConnectionState::Failed
+        } else {
+            // A failed attempt can still leave the tunnel verifiably off.
+            ConnectionState::Stopped
+        };
+    }
+
     pub fn new(connection_state: ConnectionState) -> Self {
         Self {
             connection_state,
@@ -603,9 +650,18 @@ impl Engine for Xray {
             // macOS can keep routes briefly after Xray exits, and may reuse
             // the same utun number. Observe the old route disappear first.
             let deadline = Instant::now() + Duration::from_secs(3);
-            while !self.cancelled() && !matches!(tunnel_route(), Ok(false)) {
+            while !self.cancelled() {
+                let route = tunnel_route();
+                if matches!(route, Ok(false)) {
+                    break;
+                }
                 if Instant::now() >= deadline {
-                    bail!("Previous tunnel route is still active")
+                    route.context(Diagnostic(
+                        "Cannot check the tunnel route. Check your network connection.",
+                    ))?;
+                    bail!(Diagnostic(
+                        "A previous tunnel route is still active. Disconnect other VPNs and retry."
+                    ))
                 }
                 thread::sleep(Duration::from_millis(50));
             }
@@ -678,13 +734,14 @@ impl Engine for Xray {
         }
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut waiting = self.wait_for_selection;
+        let mut missing_route = false;
         while Instant::now() < deadline && !self.cancel.load(Ordering::Relaxed) {
             let child = self
                 .child
                 .as_mut()
                 .context("Network engine is not running")?;
             if child.exited()? {
-                bail!(child.safe_diagnostic())
+                bail!(Diagnostic(child.safe_diagnostic()))
             }
             // A request sent before the first measurement can get stuck on an
             // untested fallback, even after a working server has been found.
@@ -702,14 +759,33 @@ impl Engine for Xray {
             if let Ok(response) = client.get(url.clone()).send()
                 && response.status().is_success()
                 && !child.exited()?
-                && (!self.tun || matches!(tunnel_route(), Ok(true)))
                 && !self.cancelled()
             {
-                return Ok(());
+                if !self.tun || matches!(tunnel_route(), Ok(true)) {
+                    return Ok(());
+                }
+                missing_route = true;
             }
             thread::sleep(Duration::from_millis(100));
         }
-        bail!("The proxy did not pass its HTTPS readiness check")
+        if waiting {
+            bail!(Diagnostic(
+                "Auto select found no working server. Update the subscription or select a server manually."
+            ))
+        }
+        if missing_route {
+            bail!(Diagnostic(
+                "HTTPS succeeded but the VPN route could not be verified. Check for another active VPN."
+            ))
+        }
+        if self.tun {
+            bail!(Diagnostic(
+                "The tunnel failed its HTTPS check. Check routing rules or try another server."
+            ))
+        }
+        bail!(Diagnostic(
+            "The server failed the HTTPS check before tunnel startup. Update the subscription or try another server."
+        ))
     }
 }
 
@@ -904,7 +980,9 @@ fn resolve_nodes(state: &State, mut resolve: impl FnMut(&str) -> Result<String>)
         });
     }
     if !usable {
-        bail!("The selected server hostname could not be resolved")
+        bail!(Diagnostic(
+            "Could not resolve a VPN server address. Check your connection and update the subscription."
+        ))
     }
     Ok(resolved)
 }
@@ -995,10 +1073,12 @@ fn candidate(core: &Path, profile: &Path, runtime: &Path, state: &State) -> Resu
     crate::config::validate_state(state)?;
     let resolved = resolve_candidate(state)?;
     let assets = runtime.join("geodata");
-    copy_assets(profile, state, &assets)?;
+    copy_assets(profile, state, &assets).context(Diagnostic(
+        "Could not load routing data. Check your routing presets.",
+    ))?;
     let mut config = crate::config::generate(&resolved, "tun", 2180)?;
     config["api"] = json!({"tag":"brewhale-api","listen":runtime.join("api.sock"),"services":["RoutingService"]});
-    test_config(core, &config, runtime, &assets)?;
+    test_config(core, &config, runtime, &assets).context(Diagnostic("Xray could not validate the VPN configuration. Check routing rules and update the subscription."))?;
     Ok((resolved, config))
 }
 
@@ -1042,7 +1122,7 @@ fn preflight(
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         })
-        .context("Physical network interface unavailable")?;
+        .context(Diagnostic("No physical default network interface. Check your connection and disconnect other VPNs."))?;
     if let Some(outbounds) = config["outbounds"].as_array_mut() {
         for outbound in outbounds.iter_mut().filter(|outbound| {
             outbound["tag"]
@@ -1249,16 +1329,30 @@ pub fn serve(profile: &Path, core: &Path, runtime: &Path, uid: u32) -> Result<()
     );
     let mut refresh: Option<OwnedChild> = None;
     let result = (|| -> Result<()> {
-        let initial = store.read()?;
+        let initial = store
+            .read()
+            .context(Diagnostic("Could not read the saved VPN profile."))?;
         engine.test_url = initial.test_url.clone();
-        let (mut applied_state, mut applied_config) = candidate(core, profile, runtime, &initial)?;
-        let selected = preflight(core, runtime, &applied_state, Arc::clone(&cancel))?;
+        let (mut applied_state, mut applied_config) = connection_step(
+            candidate(core, profile, runtime, &initial),
+            "Could not prepare the VPN configuration. Check the selected server and routing rules.",
+        )?;
+        let selected = connection_step(
+            preflight(core, runtime, &applied_state, Arc::clone(&cancel)),
+            "Could not start the server check. Check the network connection and try again.",
+        )?;
         seed_auto_fallback(&mut applied_config, selected.as_deref());
-        engine.start(&applied_config)?;
-        engine.ready()?;
-        crate::dns::acquire(
-            &mut crate::dns::MacSystem,
-            &mut crate::dns::FileJournal::new(runtime),
+        connection_step(
+            engine.start(&applied_config),
+            "Could not start the VPN engine.",
+        )?;
+        connection_step(engine.ready(), "Could not check the VPN tunnel.")?;
+        connection_step(
+            crate::dns::acquire(
+                &mut crate::dns::MacSystem,
+                &mut crate::dns::FileJournal::new(runtime),
+            ),
+            "Could not configure macOS DNS for the tunnel.",
         )?;
         status.connected(
             &engine,
@@ -1272,7 +1366,7 @@ pub fn serve(profile: &Path, core: &Path, runtime: &Path, uid: u32) -> Result<()
         let mut selection_at = Instant::now() + Duration::from_secs(3);
         while !cancel.load(Ordering::Relaxed) && unsafe { libc::getppid() } == parent {
             if !engine.running() {
-                bail!("The network engine exited unexpectedly")
+                bail!(Diagnostic("The network engine exited unexpectedly."))
             }
             if refresh
                 .as_mut()
@@ -1392,9 +1486,9 @@ pub fn serve(profile: &Path, core: &Path, runtime: &Path, uid: u32) -> Result<()
                                     rejected = Some(Rejected::new(revision, switching_server));
                                     status.error = Some("New configuration failed; previous connection was restored".into());
                                 }
-                                Replacement::Failed => bail!(
-                                    "New configuration and recovery both failed; VPN was stopped"
-                                ),
+                                Replacement::Failed => bail!(Diagnostic(
+                                    "Could not apply the new configuration or restart the previous connection."
+                                )),
                             }
                         }
                         Err(_) => {
@@ -1453,23 +1547,12 @@ pub fn serve(profile: &Path, core: &Path, runtime: &Path, uid: u32) -> Result<()
         &mut crate::dns::MacSystem,
         &mut crate::dns::FileJournal::new(runtime),
     );
-    let cleanup_failed = stop.is_err() || restore.is_err();
-    let result = result.and(stop).and(restore);
-    status.core_pid = None;
-    status.server = None;
-    status.connection_state = terminal_state(
-        result.is_err(),
-        cleanup_failed,
+    status.finish(
+        &result,
+        stop.is_err(),
+        restore.is_err(),
         cancel.load(Ordering::Relaxed),
     );
-    status.error = result
-        .as_ref()
-        .err()
-        .filter(|_| cleanup_failed || !cancel.load(Ordering::Relaxed))
-        .map(|_| {
-            "Connection failed or DNS recovery is incomplete; use Recover DNS before reconnecting"
-                .into()
-        });
     let _ = status.save(runtime);
-    result
+    result.and(stop).and(restore)
 }

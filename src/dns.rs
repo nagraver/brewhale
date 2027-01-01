@@ -1,4 +1,5 @@
 //! System DNS is changed only after a durable ownership journal is written.
+use crate::runtime::Diagnostic;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -36,14 +37,16 @@ pub trait JournalStore {
 fn set_verified(system: &mut impl System, name: &str, values: &[String]) -> Result<()> {
     system
         .set(name, values)
-        .context("Could not change macOS DNS settings")?;
+        .context(Diagnostic("Could not change macOS DNS settings."))?;
     // networksetup can exit successfully after reporting an authorization or
     // preferences error. Never relinquish the recovery journal on exit status alone.
     let current = system
         .get(name)
-        .context("Could not verify the macOS DNS change")?;
+        .context(Diagnostic("Could not verify the macOS DNS change."))?;
     if current != values {
-        bail!("macOS did not apply the requested DNS settings")
+        bail!(Diagnostic(
+            "macOS did not apply the requested DNS settings."
+        ))
     }
     Ok(())
 }
@@ -54,31 +57,39 @@ pub fn acquire(system: &mut impl System, store: &mut impl JournalStore) -> Resul
         applied: vec![TUN_DNS.into()],
         ..Default::default()
     };
-    let services = system.active_services()?;
+    let services = system
+        .active_services()
+        .context(Diagnostic("Could not list active macOS network services."))?;
     if services.is_empty() {
-        bail!("No active network service is available")
+        bail!(Diagnostic(
+            "No active network service is available. Check Wi-Fi or Ethernet."
+        ))
     }
     for name in services {
         let previous = match system.get(&name) {
             Ok(values) => values,
             Err(error) => {
                 let _ = restore(system, store);
-                return Err(error);
+                return Err(
+                    error.context(Diagnostic("Could not read the current macOS DNS settings."))
+                );
             }
         };
         // An unjournaled old tunnel DNS must not become the restoration target.
         if previous == journal.applied {
             let _ = restore(system, store);
-            bail!(
-                "An earlier VPN still owns system DNS; disconnect or recover it before connecting"
-            )
+            bail!(Diagnostic(
+                "The tunnel DNS address is already in use. Disconnect other VPNs and check macOS DNS settings."
+            ))
         }
         journal.previous.insert(name.clone(), previous);
         // Persist before every mutation. A crash between save and set is safe:
         // recovery restores only a service whose current value equals applied.
         if let Err(error) = store.save(&journal) {
             let _ = restore(system, store);
-            return Err(error);
+            return Err(error.context(Diagnostic(
+                "Could not save the previous DNS settings for recovery.",
+            )));
         }
         if let Err(error) = set_verified(system, &name, &journal.applied) {
             let _ = restore(system, store);

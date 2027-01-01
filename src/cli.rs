@@ -476,7 +476,15 @@ fn await_selection(
     loop {
         let tun = status()?;
         match tun["connection_state"].as_str() {
-            Some("stopping" | "stopped") => return Ok(()),
+            Some("stopped" | "failed") => {
+                if let Some(message) = tun["error"].as_str() {
+                    bail!("{message}")
+                }
+                if tun["connection_state"] == "failed" {
+                    bail!("Could not confirm the server switch. Check the VPN status.")
+                }
+                return Ok(());
+            }
             Some("connected") if tun["selection_revision"] == revision => {
                 let active = tun["applied_selected"]
                     .as_str()
@@ -501,7 +509,7 @@ fn await_selection(
                     "Server switch failed. The previous connection is active. Select a server to try again."
                 );
             }
-            Some("connected" | "starting") => (),
+            Some("connected" | "starting" | "stopping") => (),
             _ => bail!("Could not confirm the server switch. Check the VPN status."),
         }
         if tun["selection_revision"]

@@ -480,7 +480,16 @@ pub fn controller_call(profile: &Path, action: &str) -> Result<Value> {
             bail!(AUTO_UPDATE_MESSAGE);
         }
     }
-    exchange(&profile, owner, action)
+    exchange(&profile, owner, action).map_err(|error| {
+        // Homebrew updates the client separately from the installed root helper.
+        if matches!(action, "up" | "restart") && error.to_string().ends_with(
+            "VPN could not connect; the previous system DNS was restored when possible",
+        ) {
+            anyhow::anyhow!("The installed helper did not report why the VPN failed. Disconnect, use Settings > Install helper, then retry for details.")
+        } else {
+            error
+        }
+    })
 }
 
 fn auto_update_required(status: &Value) -> bool {
@@ -1150,18 +1159,8 @@ impl Controller {
         })?;
         let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
-            self.current_connection(ticket, pid)?;
-            if let Ok(status) = runtime::read_status(&self.runtime) {
-                match status.connection_state {
-                    ConnectionState::Connected => return Ok(status.native(true)),
-                    ConnectionState::Failed => bail!(
-                        "VPN could not connect; the previous system DNS was restored when possible"
-                    ),
-                    ConnectionState::Stopped | ConnectionState::Stopping => {
-                        bail!("Connection was cancelled")
-                    }
-                    ConnectionState::Starting => (),
-                }
+            if let Some(value) = self.startup_result(ticket, pid)? {
+                return Ok(value);
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -1177,12 +1176,43 @@ impl Controller {
         self.stop_locked(&mut child)?;
         bail!("Connection timed out and was stopped")
     }
-    fn current_connection(&self, ticket: u64, pid: u32) -> Result<()> {
+    fn startup_result(&self, ticket: u64, pid: u32) -> Result<Option<Value>> {
         self.admission.admitted(ticket, &self.child, |child| {
-            if child.as_ref().map(OwnedChild::id) != Some(pid) {
+            // Maintenance may have reaped this worker between polls. Read the
+            // terminal result under the same lock that guards its replacement.
+            if child.as_ref().is_some_and(|process| process.id() != pid) {
                 bail!("Connection request was superseded")
             }
-            Ok(())
+            let Ok(status) = runtime::read_status(&self.runtime) else {
+                if child.is_none() {
+                    bail!("VPN worker exited without reporting a connection status")
+                }
+                return Ok(None);
+            };
+            if child.is_none() && status.pid != pid {
+                bail!("Connection request was superseded")
+            }
+            if child.is_none()
+                && !matches!(
+                    status.connection_state,
+                    ConnectionState::Stopped | ConnectionState::Failed
+                )
+            {
+                bail!("VPN worker exited without reporting a final status")
+            }
+            match status.connection_state {
+                ConnectionState::Connected => Ok(Some(status.native(true))),
+                ConnectionState::Failed | ConnectionState::Stopped => {
+                    bail!(
+                        status
+                            .error
+                            .unwrap_or_else(|| "VPN stopped during startup".into())
+                    )
+                }
+                // The worker is still rolling back. An explicit Disconnect
+                // already cancels the admission ticket independently.
+                ConnectionState::Starting | ConnectionState::Stopping => Ok(None),
+            }
         })
     }
     fn down(&self) -> Result<Value> {
@@ -1292,16 +1322,18 @@ impl Controller {
         let Ok(mut child) = self.child.try_lock() else {
             return;
         };
-        let exited = child
+        let exited_pid = child
             .as_mut()
-            .is_some_and(|child| child.exited().unwrap_or(true));
-        if exited {
+            .and_then(|child| child.exited().unwrap_or(true).then(|| child.id()));
+        if let Some(pid) = exited_pid {
             // Reaping can wait for descendants/output readers. It belongs on the
             // maintenance thread as well, never the control socket listener.
             *child = None;
             let mut status = runtime::read_status(&self.runtime)
                 .unwrap_or_else(|_| Status::new(ConnectionState::Failed));
             if status.connection_state != ConnectionState::Stopped {
+                // Include workers that exited before their first status write.
+                status.pid = pid;
                 status.connection_state = ConnectionState::Failed;
                 status
                     .error
@@ -1311,7 +1343,7 @@ impl Controller {
                 let _ = status.save(&self.runtime);
             }
         }
-        if child.is_some() || (!exited && Instant::now() < *next_recovery) {
+        if child.is_some() || (exited_pid.is_none() && Instant::now() < *next_recovery) {
             return;
         }
         let mut status = runtime::read_status(&self.runtime)
