@@ -24,7 +24,10 @@ const LEGACY_SERVICE_ROOT: &str = "/Library/Application Support/vctl";
 const DNS_RECOVERY_VERSION: u64 = 1;
 const LIVE_SWITCH_VERSION: u64 = 1;
 const AUTO_SELECT_VERSION: u64 = 1;
-pub(crate) const AUTO_UPDATE_MESSAGE: &str = "Custom Auto select requires a newer system helper. Use Settings > Install helper while disconnected.";
+// Bump only when the installed controller, worker or engine must be replaced.
+// GUI-only releases keep the running service, even across app version changes.
+const SERVICE_REVISION: u64 = 1;
+pub(crate) const AUTO_UPDATE_MESSAGE: &str = "Custom Auto select requires a newer service. Use Settings > Update service while disconnected.";
 const DNS_RECOVERY_PENDING: &str =
     "System DNS recovery is pending; Brewhale will retry automatically";
 const RECOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
@@ -470,26 +473,55 @@ pub fn controller_call(profile: &Path, action: &str) -> Result<Value> {
     } else {
         uid
     };
-    if action != "status" {
+    if matches!(action, "up" | "restart") {
         let status = exchange(&profile, owner, "status")?;
         validate_start_status(action, &status)?;
-        if matches!(action, "up" | "restart")
-            && auto_update_required(&status)
-            && Store::new(&profile)?.read()?.custom_auto()
+    }
+    let layout = installed_layout(&profile, owner);
+    let result = exchange(&profile, owner, action)?;
+    if action == "uninstall" {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while layout.plist(&profile, owner).try_exists()?
+            || layout.socket(&profile, owner).try_exists()?
         {
-            bail!(AUTO_UPDATE_MESSAGE);
+            if Instant::now() >= deadline {
+                bail!("Service removal has not finished. Check Settings before reinstalling.")
+            }
+            thread::sleep(Duration::from_millis(100));
         }
     }
-    exchange(&profile, owner, action).map_err(|error| {
-        // Homebrew updates the client separately from the installed root helper.
-        if matches!(action, "up" | "restart") && error.to_string().ends_with(
-            "VPN could not connect; the previous system DNS was restored when possible",
-        ) {
-            anyhow::anyhow!("The installed helper did not report why the VPN failed. Disconnect, use Settings > Install helper, then retry for details.")
-        } else {
-            error
+    Ok(result)
+}
+
+/// Shared by the GUI and CLI. Never request elevation for status, disconnect,
+/// DNS recovery or removal, even when the control socket is unavailable.
+pub fn installation_required(profile: &Path, action: &str) -> Result<bool> {
+    if !matches!(action, "install" | "up" | "restart") {
+        return Ok(false);
+    }
+    let status = snapshot(profile)?;
+    let install = match status["state"].as_str() {
+        Some("off") => status["installed"] != true || status["helper_update_required"] == true,
+        Some("unknown") if action == "install" && status["helper_version"].is_null() => true,
+        Some("unknown") if status["helper_version"].is_string() => {
+            bail!("Click Disconnect to finish VPN shutdown first.")
         }
-    })
+        Some("unknown") => bail!("System service unavailable. Choose Settings > Repair service."),
+        _ if action == "install" => bail!("Disconnect before updating the system service."),
+        _ => false,
+    };
+    if install {
+        let profile = canonical(profile)?;
+        if !profile.try_exists()? {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&profile)?;
+        }
+        profile_owner(&profile, Some(unsafe { libc::getuid() }))?;
+    }
+    Ok(install)
 }
 
 fn auto_update_required(status: &Value) -> bool {
@@ -498,13 +530,13 @@ fn auto_update_required(status: &Value) -> bool {
 
 fn validate_start_status(action: &str, status: &Value) -> Result<()> {
     // Keep stop/recovery and removal available for older installed helpers.
-    // Only a new connection requires the DNS recovery fixes in the root process.
     if matches!(action, "up" | "restart")
-        && status["dnsRecoveryVersion"].as_u64().unwrap_or(0) < DNS_RECOVERY_VERSION
+        && (status["serviceRevision"].as_u64().unwrap_or(0) < SERVICE_REVISION
+            || status["dnsRecoveryVersion"].as_u64().unwrap_or(0) < DNS_RECOVERY_VERSION
+            || status["liveSwitchVersion"].as_u64().unwrap_or(0) < LIVE_SWITCH_VERSION
+            || auto_update_required(status))
     {
-        bail!(
-            "System helper update required for DNS recovery. Disconnect VPN and use Settings > Install helper."
-        )
+        bail!("Disconnect and update the system service in Settings.")
     }
     Ok(())
 }
@@ -532,7 +564,8 @@ pub fn snapshot(profile: &Path) -> Result<Value> {
         let mut status = Status::new(ConnectionState::Stopped);
         if installed {
             status.connection_state = ConnectionState::Failed;
-            status.error = Some("System helper is unavailable; reinstall it in Brewhale".into());
+            status.error =
+                Some("System service unavailable. Choose Settings > Repair service.".into());
         }
         return Ok(status.native(installed));
     }
@@ -554,6 +587,7 @@ fn connection_snapshot(value: Value) -> Result<Value> {
         .cloned()
         .context("System helper returned no connection state")?;
     status["helper_update_required"] = json!(update_required);
+    status["helper_version"] = value["version"].clone();
     status["switch_update_required"] =
         json!(value["liveSwitchVersion"].as_u64().unwrap_or(0) < LIVE_SWITCH_VERSION);
     status["auto_update_required"] = json!(auto_update_required(&value));
@@ -565,45 +599,37 @@ pub fn core_path(override_path: Option<&Path>) -> Result<PathBuf> {
     let directory = executable
         .parent()
         .context("Executable directory unavailable")?;
-    let mut candidates = Vec::new();
-    if let Some(path) = override_path {
-        candidates.push(path.to_path_buf());
+    // Both the app and the root-owned deployment ship a sibling engine.
+    // Never search PATH or the user's environment from a privileged process.
+    let bundled = directory.join("xray");
+    let path = if unsafe { libc::geteuid() } == 0 || directory.ends_with("Contents/MacOS") {
+        bundled
+    } else {
+        override_path
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::var_os("BREWHALE_CORE").map(PathBuf::from))
+            .unwrap_or_else(|| {
+                if bundled.exists() {
+                    bundled
+                } else {
+                    directory.join("../.tools/xray")
+                }
+            })
+    };
+    if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+        bail!("Bundled Xray engine is missing; reinstall Brewhale")
     }
-    if let Some(path) = std::env::var_os("BREWHALE_CORE")
-        .or_else(|| std::env::var_os("WHALE_CORE"))
-        .or_else(|| std::env::var_os("VCTL_CORE"))
-    {
-        candidates.push(PathBuf::from(path));
+    let path = canonical(&path)?;
+    let output = command_output(
+        Command::new(&path).arg("version"),
+        Duration::from_secs(5),
+        65536,
+    )?;
+    let version = String::from_utf8_lossy(&output.stdout);
+    if !output.success || !version.starts_with("Xray 26.9.9 ") {
+        bail!("Brewhale requires the bundled Xray 26.9.9 engine")
     }
-    candidates.extend([
-        directory.join("xray"),
-        directory.join(".tools/xray"),
-        directory.join("../libexec/xray"),
-        directory.join("../.tools/xray"),
-    ]);
-    if let Some(path) = std::env::var_os("PATH") {
-        candidates.extend(std::env::split_paths(&path).map(|directory| directory.join("xray")));
-    }
-    for (index, path) in candidates.iter().enumerate() {
-        if !path.exists() {
-            if index == 0 && override_path.is_some() {
-                bail!("Selected Xray executable is missing")
-            };
-            continue;
-        }
-        let path = canonical(path)?;
-        let output = command_output(
-            Command::new(&path).arg("version"),
-            Duration::from_secs(5),
-            65536,
-        )?;
-        let version = String::from_utf8_lossy(&output.stdout);
-        if !output.success || !version.starts_with("Xray 26.9.9 ") {
-            bail!("Brewhale requires the bundled Xray 26.9.9 engine")
-        }
-        return Ok(path);
-    }
-    bail!("Bundled Xray engine is missing; reinstall Brewhale")
+    Ok(path)
 }
 
 fn launchctl(arguments: &[&str], timeout: u64) -> Result<()> {
@@ -718,6 +744,25 @@ fn install_snapshot(directory: &Path, core: &Path) -> Result<PathBuf> {
     Ok(release)
 }
 
+// Only touch release directories produced by install_snapshot for this
+// profile, and only after the new controller completed its handshake.
+fn prune_snapshots(directory: &Path, current: &Path) -> Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        if path != current
+            && entry.file_type()?.is_dir()
+            && name.len() == 64
+            && name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit)
+            && entry.metadata()?.uid() == 0
+        {
+            fs::remove_dir_all(path)?;
+        }
+    }
+    Ok(())
+}
+
 trait Deployment {
     fn write(&mut self, body: &[u8]) -> Result<()>;
     fn remove(&mut self) -> Result<()>;
@@ -812,7 +857,12 @@ impl Deployment for LaunchdDeployment<'_> {
     fn ready(&mut self) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
-            if exchange_at(ServiceLayout::Current, self.profile, self.uid, "status").is_ok() {
+            if let Ok(status) =
+                exchange_at(ServiceLayout::Current, self.profile, self.uid, "status")
+                && status["ready"] == true
+                && status["version"] == crate::VERSION
+                && validate_start_status("up", &status).is_ok()
+            {
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(100));
@@ -925,11 +975,40 @@ pub fn install_controller(profile: &Path, core: &Path) -> Result<()> {
     let name = controller_label(&profile, uid);
     let target = format!("system/{name}");
     let directory = PathBuf::from(SERVICE_ROOT).join(&name);
-    let release = install_snapshot(&directory, core)?;
     let runtime = runtime_path(&profile, uid);
     ensure_root_directory(&runtime, 0o700)?;
+    let _install = RuntimeLock::acquire(runtime.join("deployment.lock"))?;
+    // Re-check after the administrator dialog. Another window or CLI may
+    // have connected meanwhile. Do not boot out a running tunnel.
+    for layout in [ServiceLayout::Current, ServiceLayout::Legacy] {
+        let dir = layout.runtime(&profile, uid);
+        if dir.try_exists()? {
+            ensure_root_directory(&dir, 0o700)?;
+            let _idle = RuntimeLock::acquire(dir.join("runtime.lock"))
+                .context("Disconnect before updating the system service.")?;
+            if let Ok(status) = runtime::read_status(&dir)
+                && matches!(
+                    status.connection_state,
+                    ConnectionState::Starting
+                        | ConnectionState::Stopping
+                        | ConnectionState::Connected
+                )
+                && is_loaded(&format!(
+                    "system/{}",
+                    layout.controller_label(&profile, uid)
+                ))?
+            {
+                bail!("Disconnect before updating the system service.")
+            }
+        }
+    }
+    let release = install_snapshot(&directory, core)?;
     let plist = controller_plist(&profile, uid);
-    let previous = fs::read(&plist).ok();
+    let previous = match fs::read(&plist) {
+        Ok(body) => Some(body),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
     let was_loaded = is_loaded(&target)?;
     // The legacy controller and separate VPN service must not silently coexist
     // with the Rust controller. launchd sends their orderly termination signal.
@@ -975,6 +1054,10 @@ pub fn install_controller(profile: &Path, core: &Path) -> Result<()> {
     let legacy_plist = PathBuf::from("/Library/LaunchDaemons").join(format!("{legacy_name}.plist"));
     if legacy_plist.exists() {
         fs::remove_file(legacy_plist)?;
+    }
+    // A maintenance failure must not undo an already verified deployment.
+    if prune_snapshots(&directory, &release).is_err() {
+        eprintln!("Could not clean up an old service release");
     }
     Ok(())
 }
@@ -1120,6 +1203,7 @@ impl Controller {
         profile_owner(&self.profile, Some(self.uid))?;
         self.admission.check(ticket)?;
         let pid = self.admission.admitted(ticket, &self.child, |child| {
+            let _deployment = RuntimeLock::acquire(self.runtime.join("deployment.lock"))?;
             if child
                 .as_mut()
                 .is_some_and(|child| !child.exited().unwrap_or(false))
@@ -1290,7 +1374,7 @@ impl Controller {
             "status" => Ok(json!({
                 "ready": true, "protocol": crate::PROTOCOL_VERSION, "version": crate::VERSION,
                 "dnsRecoveryVersion": DNS_RECOVERY_VERSION, "liveSwitchVersion": LIVE_SWITCH_VERSION,
-                "autoSelectVersion": AUTO_SELECT_VERSION,
+                "autoSelectVersion": AUTO_SELECT_VERSION, "serviceRevision": SERVICE_REVISION,
                 "tun": self.status()
             })),
             "up" => self.up(ticket),
@@ -1309,6 +1393,7 @@ impl Controller {
             }
             "install" => Ok(self.status()),
             "uninstall" => {
+                let _deployment = RuntimeLock::acquire(self.runtime.join("deployment.lock"))?;
                 let closing = self.admission.begin_close()?;
                 let status = self.down()?;
                 fs::remove_file(controller_plist(&self.profile, self.uid))?;

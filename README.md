@@ -1,78 +1,84 @@
 # Brewhale
 
-Локальный VPN-клиент для macOS 13+: логика, CLI и интерфейс GPUI на Rust,
-сетевой движок Xray. Поддерживает подписки VLESS, Trojan и Shadowsocks.
+VPN-клиент для macOS 13 и новее на Apple Silicon. Интерфейс GPUI, логика и CLI
+на Rust, сетевой движок Xray. Поддерживает подписки VLESS, Trojan и Shadowsocks.
 
 ## Установка
 
-Для Mac с Apple Silicon:
+Homebrew Cask устанавливает приложение в `/Applications/Brewhale.app`.
+Команда `brewhale` ведёт к CLI внутри этого же приложения.
 
 ```sh
 brew tap nagraver/brewhale https://github.com/nagraver/brewhale.git
-brew trust --formula nagraver/brewhale/brewhale
-brew install brewhale
-open "$(brew --prefix brewhale)/Brewhale.app"
+brew trust --cask nagraver/brewhale/brewhale
+brew install --cask brewhale
+open /Applications/Brewhale.app
 ```
 
-Имя пакета — `brewhale`: для обновления достаточно `brew update` и `brew upgrade brewhale`.
-`nagraver/brewhale` — имя источника Homebrew, оно требуется только при его подключении.
-`brew trust` разрешает загрузку одной формулы в новых версиях Homebrew; в старых
-версиях без этой команды этот шаг можно пропустить. Если другой подключённый tap
-тоже содержит `brewhale`, укажите полное имя `nagraver/brewhale/brewhale`, чтобы выбрать источник.
-Архивы также доступны в [Releases](https://github.com/nagraver/brewhale/releases).
+Если ваша версия Homebrew не знает команды `brew trust`, пропустите эту строку.
+При конфликте имён укажите полное имя `nagraver/brewhale/brewhale`.
+В [релизах](https://github.com/nagraver/brewhale/releases) указаны тип подписи
+и наличие нотарификации. Сборку с локальной подписью macOS может заблокировать.
+[Как macOS проверяет приложения](https://support.apple.com/102445).
 
-Если профиль ещё находится в `~/.config/vctl`, сначала выполните
-[перенос профиля](#перенос-профиля) старой версией приложения. При этом VPN временно
-отключается. Последующие обновления интерфейса не требуют отключения VPN.
+### Переход со старой формулы
 
-Если уже установлен `whale` из `nagraver/whale`, закройте его интерфейс через **⌘Q**
-и обновите пакет:
+Выполните один раз, если `brew list --formula --versions brewhale` показывает
+старую версию. Закройте интерфейс через **⌘Q**. Служба и профиль сохранятся.
+Сначала скачайте Cask. Удалять ссылку в Applications можно только если она
+принадлежит старой формуле. Обычный каталог приложения эта команда не затронет.
 
 ```sh
-HOMEBREW_NO_AUTO_UPDATE=1 brew tap nagraver/brewhale https://github.com/nagraver/brewhale.git
-brew trust --formula nagraver/brewhale/brewhale
-HOMEBREW_NO_AUTO_UPDATE=1 brew migrate --formula nagraver/brewhale/whale
-HOMEBREW_NO_AUTO_UPDATE=1 \
-  brew upgrade --formula nagraver/brewhale/brewhale
-brewhale --version
-brewhale status
-open "$(brew --prefix nagraver/brewhale/brewhale)/Brewhale.app"
+brew tap nagraver/brewhale https://github.com/nagraver/brewhale.git
+brew update
+brew trust --cask nagraver/brewhale/brewhale
+brew fetch --cask brewhale
+brew unlink --formula brewhale
+if [ "$(readlink /Applications/Brewhale.app)" = "$(brew --prefix)/opt/brewhale/Brewhale.app" ]; then
+  unlink /Applications/Brewhale.app
+fi
+brew install --cask brewhale
+open /Applications/Brewhale.app
 ```
 
-`formula_renames.json` сообщает Homebrew о смене имени: установленные версии
-переносятся в каталог пакета `brewhale`. После обновления старые сборки можно удалить
-командой `brew cleanup brewhale`, чтобы macOS не предлагала прежнее приложение Whale.
-Homebrew не переносит пользовательский профиль и не устанавливает
-системного помощника: эти действия выполняются отдельно.
-Старый tap можно оставить; пока подключены оба источника, для следующих обновлений
-используйте `brew upgrade nagraver/brewhale/brewhale`, чтобы явно выбрать новый.
-Установленная служба предыдущей версии доступна новому клиенту до обновления помощника
-через **Settings → Install helper**. Обновляйте помощника после отключения VPN;
-новая служба получает имя Brewhale.
+Когда приложение откроется, удалите старую формулу командой
+`brew uninstall --formula brewhale`. Если остался профиль с именем vctl,
+сначала прочитайте раздел [Перенос профиля](#перенос-профиля).
 
-Обновление с версий до **0.7.12** требует также обновить системного помощника:
-в этой версии исправлены подтверждение восстановления DNS и ошибка 22 при обмене
-со службой. После обновления пакета отключите VPN и нажмите **Update helper**
-на вкладке **Servers** либо **Settings → Install helper**. Подтвердите установку
-в системном окне macOS. До этого старое соединение можно отключить, но запуск
-нового соединения со старым помощником заблокирован.
+## Обновление
 
-Для настроек автоматического выбора в **0.8.0** обновите системного помощника.
-Если вверху есть **Update helper**, один раз нажмите
-**Disconnect**, затем **Update helper** или **Settings → Install helper**.
-Подтвердите установку в macOS и нажмите **Connect**. На помощнике 0.7.12–0.7.14
-по-прежнему доступны ручное подключение и стандартный режим Auto select.
+Закройте окно приложения через **⌘Q**. При обновлении Cask активный туннель
+остаётся под управлением работающей службы.
 
-Для подробной диагностики подключения в **0.10.1** обновите системного помощника
-через **Settings → Install helper** при отключённом VPN. После ошибки откройте
-**Details** или выполните `brewhale status` до следующей попытки подключения.
-Если не прошла проверка HTTPS до запуска туннеля, обновите подписку кнопкой
-**Update** и попробуйте другой сервер. На этом этапе клиент ещё не меняет DNS.
+```sh
+brew update && brew upgrade --cask brewhale
+brew list --cask --versions brewhale
+open /Applications/Brewhale.app
+```
 
-Если после предыдущего сбоя DNS не восстановился, при отключённом VPN используйте
-**Settings → Recover DNS** после обновления помощника. Клиент проверяет фактические
-настройки после записи, сохраняет журнал при неудаче и повторяет восстановление
-в фоне. DNS, который пользователь уже изменил вручную, не заменяется старым значением.
+## Системная служба
+
+При первом подключении macOS запросит права администратора для установки
+службы launchd. Она создаёт туннель и управляет DNS. Рабочие файлы хранятся
+в `/Library/Application Support/brewhale`, описание службы — в
+`/Library/LaunchDaemons`. Каждый профиль привязан к пользователю и пути каталога.
+
+Версия работающей службы видна в **Settings → System service** и в
+`brewhale status`. Версии интерфейса и службы могут различаться.
+При совместимых обновлениях повторного запроса прав нет. Если службе нужно
+обновление, после отключения нажмите **Connect** или **Update service**.
+Подтвердите установку в системном окне. При недоступной службе используйте
+**Repair service**. Проверка статуса и отключение не устанавливают службу.
+
+При сбое откройте **Details** или выполните `brewhale status`. Если проверка
+HTTPS не прошла до запуска туннеля, обновите подписку и попробуйте другой
+сервер. Если восстановление DNS не завершилось, при отключённом VPN выберите
+**Settings → Recover DNS**.
+
+Для удаления сначала выберите **Settings → Uninstall service** для каждого
+используемого профиля. Затем закройте приложение и выполните
+`brew uninstall --cask brewhale`. Команда удаляет приложение и ссылки.
+Служба имеет отдельный жизненный цикл, а пользовательский профиль сохраняется.
 
 ## Использование
 
@@ -107,10 +113,7 @@ Homebrew не переносит пользовательский профиль
 лимит не означает безлимит. Выбор полей хранится в `ui.json` и не переподключает VPN.
 Кнопки **Show all / Hide all** включают или скрывают все поля сразу.
 
-При первой настройке macOS запросит права администратора для установки системного
-помощника. Обновляйте помощника в **Settings**, если приложение сообщает, что
-установленная служба несовместима, или релиз содержит изменения самой службы.
-Закрытие окна не отключает VPN: для этого нажмите **Disconnect**.
+Для отключения VPN нажмите **Disconnect**. Закрытие окна сохраняет подключение.
 **⌘M** сворачивает окно, **⌘H** скрывает Brewhale, **⌘W** закрывает окно.
 **⌘,** открывает настройки. Ход подключения и ошибки видны в верхней
 строке состояния. Нажмите **Details**, чтобы прочитать ошибку целиком,
@@ -172,7 +175,7 @@ GUI и CLI используют один профиль; подписки, пр�
    через **⌘Q**. Если приложение уже обновлено, удалите старую службу командой:
 
    ```sh
-   "$(brew --prefix brewhale)/libexec/brewhale-helper" \
+   "/Applications/Brewhale.app/Contents/MacOS/brewhale-helper" \
      --home "$HOME/.config/vctl" control uninstall
    ```
 
@@ -193,7 +196,7 @@ GUI и CLI используют один профиль; подписки, пр�
    существующий профиль и не создавайте символическую ссылку вместо переноса.
 
 3. Установите актуальную версию Brewhale, откройте её и выберите
-   **Settings → Install helper**. Подтвердите системный запрос администратора,
+   **Settings → Install service**. Подтвердите системный запрос администратора,
    затем подключитесь. Подписки, выбранный сервер, правила и оформление сохраняются.
 
 Если новая служба не устанавливается, настройки остаются в новом каталоге.
@@ -249,7 +252,6 @@ GPUI использует Metal; шейдеры компилируются пр�
 
 ```sh
 make app
-open dist/Brewhale.app
 ```
 
 Приложение получает локальную ad-hoc подпись. `make app` только собирает
@@ -258,162 +260,54 @@ open dist/Brewhale.app
 Готовая иконка берётся из `assets/app-icon.png`; стандартные инструменты macOS
 `sips` и `iconutil` создают её размеры и формат `.icns`. Swift для сборки не нужен.
 
-## Ручная установка через Homebrew
+## Ручной выпуск и проверка Cask
 
-Создайте архив для Apple Silicon:
-
-```sh
-make package
-```
-
-Команда создаёт `dist/brewhale-<version>-macos-arm64.tar.gz` и файл `.sha256`.
-Лицензии зависимостей и контрольные суммы файлов собирает отдельный инструмент
-на Rust в `tools/package-notices`. Он не входит в приложение. Go нужен только
-при упаковке: прочитать список зависимостей готового Xray и проверить их исходники
-для лицензионных уведомлений. Python не требуется.
-Архив содержит приложение, CLI, помощник, Xray, автодополнение команд и лицензии.
-Упаковка ничего не публикует и не устанавливает.
-
-Проверки инструмента упаковки запускаются отдельно от приложения:
-
-```sh
-cargo fmt --manifest-path tools/package-notices/Cargo.toml -- --check
-cargo clippy --locked --offline --manifest-path tools/package-notices/Cargo.toml --target-dir target/package-tools --all-targets -- -D warnings
-cargo test --locked --offline --manifest-path tools/package-notices/Cargo.toml --target-dir target/package-tools
-```
-
-Для собственного локального tap:
-
-```sh
-brew tap-new local/brewhale
-cp Formula/brewhale.rb "$(brew --repository local/brewhale)/Formula/brewhale.rb"
-```
-
-В скопированной формуле вручную укажите:
-
-- `url` — полный адрес локального архива вида `file:///absolute/path/brewhale-<version>-macos-arm64.tar.gz`;
-- `version` — версию из `VERSION`;
-- `sha256` — сумму из созданного файла `.sha256`.
-
-Пробелы в адресе `file://` замените на `%20`. Архив сохраните в постоянном каталоге
-вне `dist`, если планируете очищать сборку. Затем установите приложение:
-
-```sh
-HOMEBREW_NO_AUTO_UPDATE=1 brew install --formula local/brewhale/brewhale
-open "$(brew --prefix local/brewhale/brewhale)/Brewhale.app"
-```
-
-Для следующей версии обновите эти три поля и выполните
-`HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade --formula local/brewhale/brewhale`.
-Если Brewhale уже установлен из другого tap, меняйте формулу именно этого tap.
-
-Формула в исходниках ссылается на опубликованный архив соответствующего релиза.
-Публикация нового архива и изменение публичной формулы выполняются вручную,
-только когда это необходимо. В проекте нет GitHub Actions или автопубликации.
-
-
-## Ручной выпуск релиза и обновление формулы
-
-Ниже пример для `0.9.1`; каждый следующий релиз получает новый номер.
-Уже опубликованные архивы и теги не заменяйте. Все команды выполняются вручную
-из корня репозитория. Сначала публикуется архив, затем формула: пока архив не доступен,
-пользователи Homebrew продолжают получать предыдущий рабочий релиз.
-
-1. Подготовьте версию и проверьте приложение. Поменяйте номер в `VERSION` и
-   `[package].version` в `Cargo.toml`. Обновите запись Brewhale в `Cargo.lock`
-   обычной проверкой Cargo, затем соберите архив:
+1. Обновите `VERSION`, `Cargo.toml` и `Cargo.lock`. При изменении системной службы,
+   требующем замены установленного помощника или Xray, увеличьте
+   `SERVICE_REVISION` в `src/service.rs`. Для изменений интерфейса этого делать не нужно.
+2. Выполните проверки и соберите архив. Go нужен для проверки зависимостей Xray
+   при сборе лицензий. Упаковка не устанавливает приложение и не публикует его.
 
    ```sh
-   release_version=0.9.1
-   release_tag="v$release_version"
-   release_archive="brewhale-$release_version-macos-arm64.tar.gz"
-   MACOSX_DEPLOYMENT_TARGET=13.0 cargo check --offline --features gui
    cargo fmt --all -- --check
    MACOSX_DEPLOYMENT_TARGET=13.0 cargo clippy --locked --all-targets --features gui -- -D warnings
+   cargo test --locked --manifest-path tools/package-notices/Cargo.toml --target-dir target/package-tools
    make package
-   open dist/Brewhale.app
+   version=$(cat VERSION)
+   archive="Brewhale-$version-macos-arm64.zip"
+   (cd dist && shasum -a 256 -c "$archive.sha256")
    ```
 
-   Проверьте изменённые экраны и команды. `make package` уже проверяет версии,
-   подпись приложения, архитектуру и контрольную сумму Xray. Не перестраивайте
-   архив после вычисления его суммы и загрузки в релиз.
-
-2. Зафиксируйте проверенные изменения приложения; `Formula/brewhale.rb` пока оставьте
-   на предыдущем релизе. Посмотрите `git status` и содержимое коммита, затем
-   отправьте код и тег:
+   В ZIP находится один Brewhale.app с лицензиями в Contents/Resources.
+   По умолчанию подпись локальная. Для Developer ID задайте
+   `BREWHALE_SIGN_IDENTITY` перед сборкой, затем отдельно пройдите
+   [нотарификацию Apple](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).
+   Если архив изменился, пересчитайте SHA-256 перед публикацией.
+3. Зафиксируйте изменения приложения в main. Оставьте Cask на предыдущей
+   версии до публикации доступного по HTTPS архива.
 
    ```sh
-   git status --short
-   git add -A
-   git diff --cached --stat
-   git commit -m "Release Brewhale $release_version"
-   git push origin main
-   git tag -a "$release_tag" -m "Brewhale $release_version"
-   git push origin "$release_tag"
+   git tag -a "v$version" -m "Brewhale $version"
+   git push --atomic origin main "refs/tags/v$version"
+   gh release create "v$version" --verify-tag --draft --title "Brewhale $version" "dist/$archive" "dist/$archive.sha256"
    ```
 
-3. Создайте описание изменений в `/tmp/brewhale-release-notes.md`. Для публикации
-   через GitHub CLI установите `gh` (`brew install gh`), проверьте `gh auth status`;
-   если вход ещё не выполнен, используйте `gh auth login --web`. Создайте черновик
-   с обоими файлами из `dist`:
-
-   ```sh
-   gh release create "$release_tag" \
-     "dist/$release_archive" "dist/$release_archive.sha256" \
-     --repo nagraver/brewhale --verify-tag --draft \
-     --title "Brewhale $release_version" --notes-file /tmp/brewhale-release-notes.md
-   gh release view "$release_tag" --repo nagraver/brewhale --web
-   ```
-
-   Убедитесь, что описание и оба вложения присутствуют. `--verify-tag` привязывает
-   выпуск к уже отправленному тегу, а `--draft` оставляет его неопубликованным.
-   См. [команду создания релиза](https://cli.github.com/manual/gh_release_create).
-
-4. Опубликуйте черновик и проверьте скачивание архива по публичной ссылке:
-
-   ```sh
-   gh release edit "$release_tag" --repo nagraver/brewhale --draft=false --latest
-   release_check_dir=$(mktemp -d)
-   curl --fail --location \
-     "https://github.com/nagraver/brewhale/releases/download/$release_tag/$release_archive" \
-     --output "$release_check_dir/$release_archive"
-   cmp "dist/$release_archive" "$release_check_dir/$release_archive"
-   ```
-
-   `cmp` завершается без вывода, если опубликованный файл совпадает с проверенной
-   сборкой. См. [публикацию черновика](https://cli.github.com/manual/gh_release_edit).
-
-5. Теперь обновите три поля в `Formula/brewhale.rb`: `version`, `url` и `sha256`.
-   Для примера выше версия — `0.9.1`, ссылка —
-   `https://github.com/nagraver/brewhale/releases/download/v0.9.1/brewhale-0.9.1-macos-arm64.tar.gz`,
-   сумма — первые 64 символа из `dist/brewhale-0.9.1-macos-arm64.tar.gz.sha256`.
-   Отправьте формулу отдельным коммитом:
-
-   ```sh
-   cat "dist/$release_archive.sha256"
-   ruby -c Formula/brewhale.rb
-   git diff --check
-   git add Formula/brewhale.rb
-   git commit -m "Update Homebrew formula to $release_version"
-   git push origin main
-   ```
-
-   Формула живёт в этом же репозитории; отдельный репозиторий Homebrew и workflow
-   не нужны. Тег релиза остаётся на коммите приложения, а формула обновляется в `main`.
-
-6. Закройте интерфейс Brewhale через **⌘Q**, обновите установленный пакет и откройте его:
+   Проверьте вложения и контрольные суммы, укажите изменения и статус подписи,
+   опубликуйте релиз вручную. В `Casks/brewhale.rb` замените `version` и `sha256`,
+   проверьте `ruby -c Casks/brewhale.rb` и отправьте изменение в main.
+4. На Mac с предыдущим Cask проверьте обновление из опубликованного источника.
 
    ```sh
    brew update
-   brew upgrade brewhale
-   brewhale --version
-   open "$(brew --prefix brewhale)/Brewhale.app"
+   brew info --cask brewhale
+   brew upgrade --cask brewhale
+   brew list --cask --versions brewhale
+   codesign --verify --deep --strict /Applications/Brewhale.app
+   open /Applications/Brewhale.app
    brewhale status
    ```
 
-   `upgrade` устанавливает новую
-   версию; `reinstall` нужен только для повторной установки той же версии.
-
-Обновление интерфейса само по себе не требует перезапуска совместимого системного
-помощника. Если релиз меняет службу или её протокол, отключите VPN старой версией,
-обновите пакет, выберите **Settings → Install helper** и подключитесь снова.
+   Сверьте версию в Settings, путь приложения и версию службы. Проверьте
+   подключение, отключение, восстановление DNS и повторный запуск. На чистом
+   Mac проверьте первую установку через `brew install --cask brewhale`.
+   Фиксируйте отдельно результат каждой проверки и ограничения Gatekeeper.

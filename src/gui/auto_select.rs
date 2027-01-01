@@ -239,7 +239,7 @@ impl Brewhale {
         } else if active {
             Some("Choose a manual server or disconnect to edit Auto select.".into())
         } else if blocked {
-            Some("Click Update helper in the status bar before saving these settings.".into())
+            Some("Click Update service in the status bar before saving these settings.".into())
         } else if needs_update {
             Some(
                 "You can save this selection. Update the helper before switching to Auto select."

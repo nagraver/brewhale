@@ -29,7 +29,7 @@ pub fn collect(package: &Path) -> Result<(String, Vec<Module>)> {
     let info = process::output(
         Command::new("go")
             .args(["version", "-m"])
-            .arg(package.join("libexec/xray")),
+            .arg(package.join("../MacOS/xray")),
         Duration::from_secs(30),
     )?;
     let (version, modules) = parse_build_info(&info)?;

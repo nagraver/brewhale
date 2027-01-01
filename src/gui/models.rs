@@ -61,6 +61,7 @@ impl Preset {
 pub struct Connection {
     pub state: String,
     pub installed: Option<bool>,
+    pub helper_version: Option<String>,
     pub error: Option<String>,
     pub applied_selected: Option<String>,
     pub connection_state: Option<String>,
@@ -153,10 +154,4 @@ pub struct LatencyResult {
     pub id: String,
     pub milliseconds: u64,
     pub error: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub struct ControllerStatus {
-    pub protocol: u32,
-    pub ready: bool,
 }

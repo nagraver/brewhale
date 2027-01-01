@@ -1,7 +1,5 @@
 //! Blocking helper operations. The GUI runs these on background workers.
-use super::models::{
-    ControllerStatus, LatencyResult, PROTOCOL_VERSION, Snapshot, SubscriptionDetails,
-};
+use super::models::{LatencyResult, PROTOCOL_VERSION, Snapshot, SubscriptionDetails};
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -101,15 +99,7 @@ impl Backend {
             ),
             "Unknown VPN action"
         );
-        let compatible = if action == "install" {
-            false
-        } else {
-            self.run_for(&["controller-status".into()], None, Duration::from_secs(15))
-                .ok()
-                .and_then(|reply| serde_json::from_str::<ControllerStatus>(&reply).ok())
-                .is_some_and(|reply| reply.ready && reply.protocol == PROTOCOL_VERSION)
-        };
-        if !compatible {
+        if brewhale::service::installation_required(&self.home, action)? {
             let helper = self.helper.to_str().context("Invalid application path")?;
             let home = self.home.to_str().context("Invalid profile path")?;
             let shell = [helper, "--home", home, "_controller-install"]
@@ -123,8 +113,18 @@ impl Backend {
             command.args(["-e", &script]);
             let reply = capture(&mut command, None, OPERATION_TIMEOUT, None, |_| Ok(()))?;
             if !reply.status.success() {
+                let message = String::from_utf8_lossy(&reply.stderr);
+                if message.contains("(-128)") {
+                    bail!("System service installation cancelled.")
+                }
+                if message.contains("Disconnect before") {
+                    bail!("Disconnect before updating the system service.")
+                }
+                if message.contains("previous installation was restored") {
+                    bail!("Service update failed. The previous installation was restored.")
+                }
                 bail!(
-                    "System helper installation was not completed. Approve the macOS administrator request and try again."
+                    "Service installation failed. Check administrator approval and the service in Settings."
                 );
             }
         }

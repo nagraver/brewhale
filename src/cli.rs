@@ -238,7 +238,6 @@ fn helper_path() -> Result<PathBuf> {
         .context("Application directory unavailable")?;
     for path in [
         directory.join("brewhale-helper"),
-        directory.join("../libexec/brewhale-helper"),
         directory.join("../MacOS/brewhale-helper"),
     ] {
         if path.is_file() {
@@ -279,6 +278,14 @@ pub fn public_main() -> Result<()> {
         snapshot["tun"]["state"].as_str().unwrap_or("unknown"),
         snapshot["serverName"].as_str().unwrap_or("Unavailable")
     );
+    if let Some(version) = snapshot["tun"]["helper_version"].as_str() {
+        let note = if snapshot["tun"]["helper_update_required"] == true {
+            " (update on next connection)"
+        } else {
+            ""
+        };
+        println!("System service: {version}{note}");
+    }
     if let Some(error) = snapshot["tun"]["error"]
         .as_str()
         .filter(|error| !error.is_empty())
@@ -293,12 +300,7 @@ fn controller_action(
     action: &str,
     bootstrap: bool,
 ) -> Result<Value> {
-    if bootstrap
-        && installation_required(
-            action,
-            action != "install" && service::controller_call(home, "status").is_ok(),
-        )
-    {
+    if bootstrap && service::installation_required(home, action)? {
         let mut command = Command::new("/usr/bin/sudo");
         command
             .arg(std::env::current_exe()?)
@@ -324,9 +326,6 @@ fn controller_action(
             action
         },
     )
-}
-fn installation_required(action: &str, compatible: bool) -> bool {
-    action == "install" || !compatible
 }
 fn validate_candidate(
     store: &Store,
@@ -450,7 +449,7 @@ fn select_server(store: &Store, core: Option<&Path>, before: State, id: String) 
     }
     if connected && status["switch_update_required"] == true {
         bail!(
-            "To switch servers while connected, disconnect once and choose Settings > Install helper."
+            "To switch servers while connected, disconnect once and choose Settings > Update service."
         );
     }
     let mut candidate = before.clone();

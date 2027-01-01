@@ -32,9 +32,7 @@ struct Manifest {
     architecture: &'static str,
     minimum_macos: &'static str,
     xray_version: String,
-    signature: &'static str,
-    notarized: bool,
-    files: BTreeMap<String, String>,
+    resources: BTreeMap<String, String>,
 }
 
 fn main() -> Result<()> {
@@ -100,9 +98,7 @@ fn main() -> Result<()> {
             architecture: "arm64",
             minimum_macos: "13.0",
             xray_version: core_version,
-            signature: "ad-hoc",
-            notarized: false,
-            files: hashes,
+            resources: hashes,
         },
     )?;
     println!(

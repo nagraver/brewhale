@@ -105,13 +105,7 @@ impl Brewhale {
         let choice = s.displayed_selection();
         let disable_connection = stopping
             || (self.busy.is_some() && !(can_disconnect && self.pending_selection.is_some()))
-            || (!can_disconnect
-                && (s.nodes.is_empty()
-                    || self.status_error.is_some()
-                    || (s.tun.auto_update_required
-                        && s.selected == "auto"
-                        && s.auto_select != AutoSelect::default())
-                    || s.tun.helper_update_required));
+            || (!can_disconnect && (s.nodes.is_empty() || self.status_error.is_some()));
         let subtitle = if choice == "auto" {
             s.auto_select.servers.as_ref().map_or_else(
                 || "All servers".to_string(),

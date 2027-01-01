@@ -433,9 +433,9 @@ impl Brewhale {
                 Work::Tunnel(action) => match action.as_str() {
                     "up" => "Connecting…",
                     "down" => "Disconnecting…",
-                    "install" => "Installing helper…",
+                    "install" => "Setting up service…",
                     "recover" => "Restoring DNS…",
-                    "uninstall" => "Removing helper…",
+                    "uninstall" => "Removing service…",
                     _ => label,
                 },
                 _ => label,
@@ -564,8 +564,8 @@ impl Brewhale {
     }
     fn show_helper_update(&mut self, cx: &mut Context<Self>) {
         self.details = Some((
-            "Update system helper",
-            "Click Update helper in the status bar while disconnected to enable all server selection options.".into(),
+            "Update system service",
+            "Your current connection will keep running. Disconnect and click Connect to update the service with macOS administrator approval.".into(),
         ));
         self.focus_modal = true;
         cx.notify();
@@ -577,9 +577,7 @@ impl Brewhale {
         let tun = snapshot.map(|s| &s.tun);
         let error = self.error.as_ref().or(self.status_error.as_ref());
         let connected = tun.is_some_and(|t| t.state == "on") && self.status_error.is_none();
-        let helper_update = tun.is_some_and(|t| {
-            t.helper_update_required || t.switch_update_required || t.auto_update_required
-        });
+        let helper_update = tun.is_some_and(|t| t.helper_update_required);
         let mut bar = row()
             .absolute()
             .inset_0()
@@ -660,7 +658,7 @@ impl Brewhale {
             } else if helper_update {
                 let active = tun.is_some_and(|t| t.active());
                 bar = bar.child(
-                    action("update-helper", "Update helper")
+                    action("update-helper", "Update service")
                         .text_color(colors.warning)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if active {
@@ -1017,23 +1015,58 @@ impl Brewhale {
                     )
                 })),
         );
+        let installed = s.tun.installed == Some(true);
+        let unavailable = installed && s.tun.helper_version.is_none();
         let locked = s.tun.active() || self.busy.is_some();
-        let service = card(cx)
-            .child(settings_header("System service", if s.tun.installed.unwrap_or(false) {
-                "The VPN keeps running when this window is closed."
-            } else { "The system helper will be installed when you connect." }, cx))
-            .child(row().gap_2()
-                .child(self.button("install-service", "Install helper", Work::Tunnel("install".into()), cx)
-                    .map(|b| action_style(b, cx)).disabled_style(locked, cx))
-                .child(self.button("recover-dns", "Recover DNS", Work::Tunnel("recover".into()), cx)
-                    .map(|b| action_style(b, cx)).disabled_style(locked, cx))
-                .child(action_button("uninstall", cx).label("Uninstall service").text_color(colors.error)
-                    .disabled_style(self.busy.is_some(), cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.confirm(
-                        "Uninstall service".into(),
+        let (service_status, install_label) = match s.tun.helper_version.as_deref() {
+            Some(version) if s.tun.helper_update_required => (
+                format!("Version {version} · An update will be requested on the next connection."),
+                Some("Update service"),
+            ),
+            Some(version) => (
+                format!("Version {version} · Ready. Closing Brewhale keeps your VPN connected."),
+                None,
+            ),
+            None if installed => (
+                "Service unavailable. Repair requires administrator approval.".into(),
+                Some("Repair service"),
+            ),
+            None => (
+                "The first connection requires macOS administrator approval.".into(),
+                Some("Install service"),
+            ),
+        };
+        let mut actions = row().gap_2();
+        if let Some(label) = install_label {
+            actions = actions.child(
+                self.button("install-service", label, Work::Tunnel("install".into()), cx)
+                    .map(|b| action_style(b, cx))
+                    .disabled_style(locked || (!unavailable && s.tun.state == "unknown"), cx),
+            );
+        }
+        if installed && !unavailable {
+            let recover = self
+                .button(
+                    "recover-dns",
+                    "Recover DNS",
+                    Work::Tunnel("recover".into()),
+                    cx,
+                )
+                .map(|b| action_style(b, cx))
+                .disabled_style(locked, cx);
+            let remove = action_button("uninstall", cx)
+                .label("Uninstall service").text_color(colors.error)
+                .disabled_style(self.busy.is_some(), cx)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.confirm("Uninstall service".into(),
                         "Disconnect the VPN and remove its system service? Your profile will be kept.".into(),
-                        Work::Tunnel("uninstall".into()), cx,
-                    )))));
+                        Work::Tunnel("uninstall".into()), cx)
+                }));
+            actions = actions.child(recover).child(remove);
+        }
+        let service = card(cx)
+            .child(settings_header("System service", service_status, cx))
+            .child(actions);
         column()
             .gap_3()
             .id("settings-scroll")

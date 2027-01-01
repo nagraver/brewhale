@@ -1,5 +1,5 @@
 #!/bin/sh
-# Create a local Homebrew archive from an already built app. Does not publish or install.
+# Stage a single application bundle. Publication and installation are manual.
 set -eu
 cd "$(dirname "$0")/.."
 version=$(cat VERSION)
@@ -33,7 +33,7 @@ expected_sha=$(awk '$2 == "arm64" {print $1}' XRAY_SHA256)
 test -n "$expected_sha"
 test "$(shasum -a 256 "$core" | awk '{print $1}')" = "$expected_sha"
 
-name="brewhale-$version-macos-arm64"
+name="Brewhale-$version-macos-arm64"
 staging=$(mktemp -d "$PWD/dist/.package.XXXXXX")
 trap 'rm -rf "$staging"' EXIT HUP INT TERM
 # Deep app signing replaces the engine's linker signature. Reproduce that
@@ -45,16 +45,12 @@ case "$("$app/Contents/MacOS/xray" version)" in
   "Xray $core_version "*) ;;
   *) echo "Unexpected bundled Xray version." >&2; exit 1 ;;
 esac
-package="$staging/$name"
-mkdir -p "$package/bin" "$package/libexec" "$package/completions" "$package/licenses/xray"
-cp -p "$app/Contents/Helpers/brewhale" "$package/bin/brewhale"
-cp -p "$app/Contents/MacOS/brewhale-helper" "$package/libexec/brewhale-helper"
-cp -p "$app/Contents/MacOS/xray" "$package/libexec/xray"
-ditto --noextattr --noqtn "$app" "$package/Brewhale.app"
-cmp "$package/bin/brewhale" "$package/Brewhale.app/Contents/Helpers/brewhale"
-cmp "$package/libexec/brewhale-helper" "$package/Brewhale.app/Contents/MacOS/brewhale-helper"
+bundle="$staging/Brewhale.app"
+ditto --noextattr "$app" "$bundle"
+package="$bundle/Contents/Resources"
+mkdir -p "$package/completions" "$package/licenses/xray"
 cp completions/_brewhale completions/brewhale.bash completions/brewhale.fish "$package/completions/"
-cp VERSION XRAY_VERSION README.md "$package/"
+cp README.md "$package/"
 curl --fail --location --silent --show-error --connect-timeout 10 --max-time 60 \
   --proto '=https' --proto-redir '=https' \
   "https://raw.githubusercontent.com/XTLS/Xray-core/v$core_version/LICENSE" \
@@ -69,8 +65,17 @@ rust_sysroot=$("$rustc" --print sysroot)
   --manifest-path tools/package-notices/Cargo.toml --target-dir target/package-tools -- \
   "$package" "$staging/cargo-metadata.json" "$version" "$core_version" "$rust_sysroot"
 
-codesign --verify --deep --strict "$package/Brewhale.app"
-COPYFILE_DISABLE=1 tar -czf "$staging/$name.tar.gz" -C "$staging" "$name"
-mv "$staging/$name.tar.gz" "dist/$name.tar.gz"
-(cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
-cat "dist/$name.tar.gz.sha256"
+# Sign inside out after all resources have been added. Never substitute an
+# ad-hoc signature if a requested Developer ID signature fails.
+if [ -n "${BREWHALE_SIGN_IDENTITY:-}" ]; then
+  for item in "$bundle/Contents/Helpers/brewhale" "$bundle/Contents/MacOS/brewhale-helper" "$bundle/Contents/MacOS/xray" "$bundle"; do
+    codesign --force --options runtime --timestamp --sign "$BREWHALE_SIGN_IDENTITY" "$item"
+  done
+else
+  codesign --force --sign - "$bundle"
+fi
+codesign --verify --deep --strict "$bundle"
+ditto -c -k --norsrc --keepParent "$bundle" "$staging/$name.zip"
+mv "$staging/$name.zip" "dist/$name.zip"
+(cd dist && shasum -a 256 "$name.zip" > "$name.zip.sha256")
+cat "dist/$name.zip.sha256"
