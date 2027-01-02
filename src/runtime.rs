@@ -1,5 +1,6 @@
 //! Owns Xray children and applies validated configurations transactionally.
 use crate::{
+    dns::{Resolvers, tunnel_interface},
     model::State,
     store::{Store, atomic_write},
 };
@@ -54,13 +55,8 @@ enum Replacement {
     Restored,
     Failed,
 }
-fn replace(
-    engine: &mut impl Engine,
-    candidate: &Value,
-    previous: &Value,
-    mut verify_dns: impl FnMut() -> Result<()>,
-) -> Result<Replacement> {
-    // The global TUN lease and original DNS journal stay with this worker.
+fn replace(engine: &mut impl Engine, candidate: &Value, previous: &Value) -> Result<Replacement> {
+    // The global TUN lease stays with this worker.
     // The rollback must pass the same checks as the requested connection.
     for (config, outcome) in [
         (candidate, Replacement::Applied),
@@ -73,7 +69,6 @@ fn replace(
         if engine.start(config).is_ok()
             && engine.ready().is_ok()
             && !engine.cancelled()
-            && verify_dns().is_ok()
             && engine.running()
             && !engine.cancelled()
         {
@@ -82,33 +77,6 @@ fn replace(
     }
     engine.stop()?;
     Ok(Replacement::Failed)
-}
-
-/// Keep DNS pointed at the tunnel throughout a restart. Re-acquiring it would
-/// briefly restore the user's resolvers and overwrite concurrent manual edits.
-fn verify_tunnel_dns(
-    system: &mut impl crate::dns::System,
-    store: &mut impl crate::dns::JournalStore,
-) -> Result<()> {
-    check_tunnel_dns(system, store)?;
-    system.flush()
-}
-
-fn check_tunnel_dns(
-    system: &mut impl crate::dns::System,
-    store: &mut impl crate::dns::JournalStore,
-) -> Result<()> {
-    let journal = store.load()?.context("Missing DNS recovery journal")?;
-    let services = system.active_services()?;
-    if journal.applied != [crate::dns::TUN_DNS] || services.is_empty() {
-        bail!("Cannot verify tunnel DNS")
-    }
-    for name in services {
-        if !journal.previous.contains_key(&name) || system.get(&name)? != journal.applied {
-            bail!("System DNS changed during reconnect")
-        }
-    }
-    Ok(())
 }
 
 pub struct CommandOutput {
@@ -492,13 +460,7 @@ pub struct Status {
     pub operation_error: Option<String>,
 }
 impl Status {
-    fn finish(
-        &mut self,
-        result: &Result<()>,
-        stop_failed: bool,
-        dns_pending: bool,
-        cancelled: bool,
-    ) {
+    fn finish(&mut self, result: &Result<()>, stop_failed: bool, cancelled: bool) {
         self.core_pid = None;
         self.server = None;
         let mut messages = Vec::new();
@@ -516,12 +478,8 @@ impl Status {
         if stop_failed {
             messages.push("VPN shutdown is incomplete. Click Disconnect.");
         }
-        if dns_pending {
-            messages
-                .push("DNS recovery is pending. Use Settings > Recover DNS after disconnecting.");
-        }
         self.error = (!messages.is_empty()).then(|| messages.join(" "));
-        self.connection_state = if stop_failed || dns_pending {
+        self.connection_state = if stop_failed {
             ConnectionState::Failed
         } else {
             // A failed attempt can still leave the tunnel verifiably off.
@@ -609,6 +567,8 @@ struct Xray {
     test_url: String,
     cancel: Arc<AtomicBool>,
     tun: bool,
+    resolvers: Option<Resolvers>,
+    probe_ipv6: bool,
     wait_for_selection: bool,
     probe_urls: Vec<(Value, String)>,
 }
@@ -631,6 +591,8 @@ impl Xray {
             test_url: test_url.into(),
             cancel,
             tun,
+            resolvers: None,
+            probe_ipv6: false,
             wait_for_selection: false,
             probe_urls: Vec::new(),
         }
@@ -651,8 +613,8 @@ impl Engine for Xray {
             // the same utun number. Observe the old route disappear first.
             let deadline = Instant::now() + Duration::from_secs(3);
             while !self.cancelled() {
-                let route = tunnel_route();
-                if matches!(route, Ok(false)) {
+                let route = tunnel_interface();
+                if matches!(route, Ok(None)) {
                     break;
                 }
                 if Instant::now() >= deadline {
@@ -673,7 +635,15 @@ impl Engine for Xray {
             self.test_url = url.clone();
         }
         let path = self.directory.join("config.json");
-        atomic_write(&path, &serde_json::to_vec(config)?, 0o600)?;
+        let mut launch_config = config.clone();
+        if self.tun {
+            let resolvers =
+                connection_step(Resolvers::read(), "Could not read macOS DNS servers.")?;
+            resolvers.configure(&mut launch_config)?;
+            self.probe_ipv6 = config["dns"]["queryStrategy"] == "UseIPv6";
+            self.resolvers = Some(resolvers);
+        }
+        atomic_write(&path, &serde_json::to_vec(&launch_config)?, 0o600)?;
         let _ = fs::remove_file(self.directory.join("api.sock"));
         let mut child = OwnedChild::spawn_with_input(
             Command::new(std::env::current_exe()?)
@@ -761,7 +731,24 @@ impl Engine for Xray {
                 && !child.exited()?
                 && !self.cancelled()
             {
-                if !self.tun || matches!(tunnel_route(), Ok(true)) {
+                if !self.tun {
+                    return Ok(());
+                }
+                if let Ok(Some(interface)) = tunnel_interface() {
+                    let resolvers = self.resolvers.as_ref().context("Missing tunnel DNS plan")?;
+                    connection_step(
+                        resolvers.verify_routes(&interface),
+                        "Could not verify the DNS routes.",
+                    )?;
+                    connection_step(
+                        resolvers.probe(&url, self.probe_ipv6),
+                        "DNS lookup through the VPN failed. Check Settings > DNS or try another server.",
+                    )?;
+                    if Resolvers::read()? != *resolvers || !self.running() {
+                        bail!(Diagnostic(
+                            "The network changed during connection. Please retry."
+                        ))
+                    }
                     return Ok(());
                 }
                 missing_route = true;
@@ -789,32 +776,6 @@ impl Engine for Xray {
     }
 }
 
-fn tunnel_route() -> Result<bool> {
-    let result = command_output(
-        Command::new("/sbin/route").args(["-n", "get", crate::dns::TUN_DNS]),
-        Duration::from_secs(2),
-        8192,
-    )?;
-    if !result.success {
-        bail!("Cannot inspect tunnel route")
-    }
-    is_tunnel_route(&String::from_utf8_lossy(&result.stdout))
-}
-
-fn is_tunnel_route(output: &str) -> Result<bool> {
-    let field = |key| {
-        output
-            .lines()
-            .find_map(|line| line.trim().strip_prefix(key).map(str::trim))
-    };
-    let interface = field("interface:")
-        .filter(|s| !s.is_empty())
-        .context("Missing route interface")?;
-    Ok(field("gateway:") == Some("172.28.0.1")
-        && interface
-            .strip_prefix("utun")
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
-}
 fn process_command(pid: u32) -> Result<String> {
     let result = command_output(
         Command::new("/bin/ps").args(["-p", &pid.to_string(), "-o", "command="]),
@@ -917,13 +878,10 @@ pub(crate) fn recover(runtime: &Path, _lease: &crate::service::TunLease) -> Resu
         recover_engine(&entry.path())?;
         fs::remove_dir_all(entry.path())?;
     }
-    crate::dns::restore(
-        &mut crate::dns::MacSystem,
-        &mut crate::dns::FileJournal::new(runtime),
-    )
+    Ok(())
 }
 pub(crate) fn recovery_needed(runtime: &Path) -> Result<bool> {
-    if runtime.join("engine.json").try_exists()? || runtime.join("dns-restore.json").try_exists()? {
+    if runtime.join("engine.json").try_exists()? {
         return Ok(true);
     }
     for entry in fs::read_dir(runtime)? {
@@ -1347,13 +1305,6 @@ pub fn serve(profile: &Path, core: &Path, runtime: &Path, uid: u32) -> Result<()
             "Could not start the VPN engine.",
         )?;
         connection_step(engine.ready(), "Could not check the VPN tunnel.")?;
-        connection_step(
-            crate::dns::acquire(
-                &mut crate::dns::MacSystem,
-                &mut crate::dns::FileJournal::new(runtime),
-            ),
-            "Could not configure macOS DNS for the tunnel.",
-        )?;
         status.connected(
             &engine,
             &applied_state,
@@ -1362,11 +1313,44 @@ pub fn serve(profile: &Path, core: &Path, runtime: &Path, uid: u32) -> Result<()
         )?;
         let mut applied = fingerprint(&initial)?;
         let mut rejected: Option<Rejected> = None;
+        let mut check_network_at = Instant::now() + Duration::from_secs(5);
         let mut refresh_at = Instant::now();
         let mut selection_at = Instant::now() + Duration::from_secs(3);
         while !cancel.load(Ordering::Relaxed) && unsafe { libc::getppid() } == parent {
             if !engine.running() {
                 bail!(Diagnostic("The network engine exited unexpectedly."))
+            }
+            if Instant::now() >= check_network_at {
+                let current = connection_step(
+                    Resolvers::read(),
+                    "Could not inspect DNS after a network change.",
+                )?;
+                let interface = tunnel_interface().ok().flatten();
+                if engine.resolvers.as_ref() != Some(&current)
+                    || interface.is_none_or(|name| current.verify_routes(&name).is_err())
+                {
+                    // The configuration is unchanged, but Xray must recreate any
+                    // host routes against the new network, including on rollback.
+                    status.connection_state = ConnectionState::Starting;
+                    status.error = None;
+                    status.save(runtime)?;
+                    engine.stop()?;
+                    connection_step(
+                        engine.start(&applied_config),
+                        "Could not restart the tunnel after a network change.",
+                    )?;
+                    connection_step(
+                        engine.ready(),
+                        "Could not verify the VPN after a network change.",
+                    )?;
+                    status.connected(
+                        &engine,
+                        &applied_state,
+                        &applied_config,
+                        status.selection_revision,
+                    )?;
+                }
+                check_network_at = Instant::now() + Duration::from_secs(5);
             }
             if refresh
                 .as_mut()
@@ -1429,12 +1413,6 @@ pub fn serve(profile: &Path, core: &Path, runtime: &Path, uid: u32) -> Result<()
                                 let selected =
                                     preflight(core, runtime, &state, Arc::clone(&cancel))?;
                                 seed_auto_fallback(&mut config, selected.as_deref());
-                                // Do not tear down the working tunnel if macOS
-                                // has already changed DNS ownership underneath us.
-                                check_tunnel_dns(
-                                    &mut crate::dns::MacSystem,
-                                    &mut crate::dns::FileJournal::new(runtime),
-                                )?;
                             }
                             Ok((state, config))
                         },
@@ -1462,13 +1440,7 @@ pub fn serve(profile: &Path, core: &Path, runtime: &Path, uid: u32) -> Result<()
                                     (applied_config.clone(), previous_url.clone()),
                                     (config.clone(), current.test_url.clone()),
                                 ];
-                                let outcome =
-                                    replace(&mut engine, &config, &applied_config, || {
-                                        verify_tunnel_dns(
-                                            &mut crate::dns::MacSystem,
-                                            &mut crate::dns::FileJournal::new(runtime),
-                                        )
-                                    })?;
+                                let outcome = replace(&mut engine, &config, &applied_config)?;
                                 engine.probe_urls.clear();
                                 outcome
                             } else {
@@ -1543,16 +1515,7 @@ pub fn serve(profile: &Path, core: &Path, runtime: &Path, uid: u32) -> Result<()
     let _ = status.save(runtime);
     drop(refresh);
     let stop = engine.stop();
-    let restore = crate::dns::restore(
-        &mut crate::dns::MacSystem,
-        &mut crate::dns::FileJournal::new(runtime),
-    );
-    status.finish(
-        &result,
-        stop.is_err(),
-        restore.is_err(),
-        cancel.load(Ordering::Relaxed),
-    );
+    status.finish(&result, stop.is_err(), cancel.load(Ordering::Relaxed));
     let _ = status.save(runtime);
-    result.and(stop).and(restore)
+    result.and(stop)
 }

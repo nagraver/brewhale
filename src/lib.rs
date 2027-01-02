@@ -1,6 +1,6 @@
 pub mod cli;
 pub mod config;
-pub mod dns;
+mod dns;
 pub mod latency;
 pub mod model;
 pub mod profiles;

@@ -878,7 +878,16 @@ impl Brewhale {
     }
     fn dns_settings(&self, s: &Snapshot, cx: &mut Context<Self>) -> Div {
         let mut info = card(cx).child(
-            settings_header("DNS", "System DNS is restored on disconnect.", cx).child(
+            settings_header(
+                "DNS",
+                if s.tun.helper_update_required {
+                    "Update the service to keep macOS DNS settings unchanged."
+                } else {
+                    "Brewhale leaves macOS DNS settings unchanged."
+                },
+                cx,
+            )
+            .child(
                 settings_action("edit-dns", "Edit DNS", cx)
                     .disabled_style(self.busy.is_some(), cx)
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1045,15 +1054,18 @@ impl Brewhale {
             );
         }
         if installed && !unavailable {
-            let recover = self
-                .button(
-                    "recover-dns",
-                    "Recover DNS",
-                    Work::Tunnel("recover".into()),
-                    cx,
-                )
-                .map(|b| action_style(b, cx))
-                .disabled_style(locked, cx);
+            if s.tun.helper_update_required {
+                let recover = self
+                    .button(
+                        "recover-dns",
+                        "Recover DNS",
+                        Work::Tunnel("recover".into()),
+                        cx,
+                    )
+                    .map(|b| action_style(b, cx))
+                    .disabled_style(locked, cx);
+                actions = actions.child(recover);
+            }
             let remove = action_button("uninstall", cx)
                 .label("Uninstall service").text_color(colors.error)
                 .disabled_style(self.busy.is_some(), cx)
@@ -1062,7 +1074,7 @@ impl Brewhale {
                         "Disconnect the VPN and remove its system service? Your profile will be kept.".into(),
                         Work::Tunnel("uninstall".into()), cx)
                 }));
-            actions = actions.child(recover).child(remove);
+            actions = actions.child(remove);
         }
         let service = card(cx)
             .child(settings_header("System service", service_status, cx))

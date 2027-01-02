@@ -117,6 +117,11 @@ impl Backend {
                 if message.contains("(-128)") {
                     bail!("System service installation cancelled.")
                 }
+                if message.contains("Use Recover DNS") {
+                    bail!(
+                        "The previous service has pending DNS changes. Use Settings > Recover DNS before upgrading."
+                    )
+                }
                 if message.contains("Disconnect before") {
                     bail!("Disconnect before updating the system service.")
                 }

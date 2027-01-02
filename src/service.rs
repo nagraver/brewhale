@@ -21,15 +21,14 @@ use std::time::{Duration, Instant};
 const SERVICE_ROOT: &str = "/Library/Application Support/brewhale";
 // Existing controllers must remain reachable until an orderly helper upgrade.
 const LEGACY_SERVICE_ROOT: &str = "/Library/Application Support/vctl";
-const DNS_RECOVERY_VERSION: u64 = 1;
 const LIVE_SWITCH_VERSION: u64 = 1;
 const AUTO_SELECT_VERSION: u64 = 1;
 // Bump only when the installed controller, worker or engine must be replaced.
 // GUI-only releases keep the running service, even across app version changes.
-const SERVICE_REVISION: u64 = 1;
+const SERVICE_REVISION: u64 = 2;
 pub(crate) const AUTO_UPDATE_MESSAGE: &str = "Custom Auto select requires a newer service. Use Settings > Update service while disconnected.";
-const DNS_RECOVERY_PENDING: &str =
-    "System DNS recovery is pending; Brewhale will retry automatically";
+const ENGINE_RECOVERY_PENDING: &str =
+    "VPN engine cleanup is pending. Brewhale will retry automatically.";
 const RECOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,7 +251,7 @@ pub(crate) fn exclusive_tun() -> Result<TunLease> {
 }
 fn acquire_tun_locks(current: PathBuf, legacy: PathBuf) -> Result<TunLease> {
     // Old installed helpers know only the second lock. Holding both prevents a
-    // legacy profile and a Brewhale profile from owning system DNS together.
+    // legacy profile and a Brewhale profile from owning the tunnel together.
     let locks = vec![
         RuntimeLock::acquire(current)?,
         RuntimeLock::acquire(legacy)?,
@@ -267,8 +266,7 @@ fn recover_stopped(runtime: &Path) -> Result<()> {
     let system = exclusive_tun()?;
     runtime::recover(runtime, &system)
 }
-/// The system lease is required before interpreting any profile's shared DNS value.
-/// Recover stale children/journals before a different profile acquires that value.
+/// Reap stale engines under the global lease before starting a new profile.
 pub(crate) fn recover_stale_runtimes(lease: &TunLease, current: &Path) -> Result<()> {
     for layout in [ServiceLayout::Current, ServiceLayout::Legacy] {
         let root = layout.root().join("runtime");
@@ -532,7 +530,6 @@ fn validate_start_status(action: &str, status: &Value) -> Result<()> {
     // Keep stop/recovery and removal available for older installed helpers.
     if matches!(action, "up" | "restart")
         && (status["serviceRevision"].as_u64().unwrap_or(0) < SERVICE_REVISION
-            || status["dnsRecoveryVersion"].as_u64().unwrap_or(0) < DNS_RECOVERY_VERSION
             || status["liveSwitchVersion"].as_u64().unwrap_or(0) < LIVE_SWITCH_VERSION
             || auto_update_required(status))
     {
@@ -588,8 +585,7 @@ fn connection_snapshot(value: Value) -> Result<Value> {
         .context("System helper returned no connection state")?;
     status["helper_update_required"] = json!(update_required);
     status["helper_version"] = value["version"].clone();
-    status["switch_update_required"] =
-        json!(value["liveSwitchVersion"].as_u64().unwrap_or(0) < LIVE_SWITCH_VERSION);
+    status["switch_update_required"] = json!(update_required);
     status["auto_update_required"] = json!(auto_update_required(&value));
     Ok(status)
 }
@@ -673,7 +669,7 @@ fn stop_job(job: &mut impl StoppingJob, timeout: Duration) -> Result<()> {
     }
     job.bootout()?;
     // bootout acknowledges removal before a running job has actually exited.
-    // launchd retains its label while SIGTERM/DNS cleanup is still in progress.
+    // launchd retains its label while SIGTERM cleanup is still in progress.
     let started = Instant::now();
     while job.loaded()? {
         let remaining = timeout.saturating_sub(started.elapsed());
@@ -694,7 +690,7 @@ impl StoppingJob for LaunchdJob<'_> {
     }
 }
 fn stop_launchd(target: &str) -> Result<()> {
-    // The controller plist grants 120 seconds for orderly child/DNS shutdown.
+    // The controller plist grants 120 seconds for orderly child shutdown.
     // Only launchd may enforce its exit timeout; installation never force-kills it.
     stop_job(&mut LaunchdJob(target), Duration::from_secs(130))
 }
@@ -986,6 +982,11 @@ pub fn install_controller(profile: &Path, core: &Path) -> Result<()> {
             ensure_root_directory(&dir, 0o700)?;
             let _idle = RuntimeLock::acquire(dir.join("runtime.lock"))
                 .context("Disconnect before updating the system service.")?;
+            // Only the old service may finish its own outstanding DNS changes.
+            // Never replace it while the user still needs its recovery command.
+            if dir.join("dns-restore.json").try_exists()? {
+                bail!("Use Recover DNS in the previous service before upgrading.")
+            }
             if let Ok(status) = runtime::read_status(&dir)
                 && matches!(
                     status.connection_state,
@@ -1175,7 +1176,7 @@ impl Drop for Stopping<'_> {
     }
 }
 fn fresh_status(mut status: Status, now: f64) -> Status {
-    // Validation, proxy preflight and orderly DNS recovery are bounded operations
+    // Validation, proxy preflight and orderly engine recovery are bounded operations
     // that may take longer than the steady-state three-second selection poll.
     let maximum_age = match status.connection_state {
         ConnectionState::Starting | ConnectionState::Stopping => 120.0,
@@ -1373,24 +1374,14 @@ impl Controller {
         match action {
             "status" => Ok(json!({
                 "ready": true, "protocol": crate::PROTOCOL_VERSION, "version": crate::VERSION,
-                "dnsRecoveryVersion": DNS_RECOVERY_VERSION, "liveSwitchVersion": LIVE_SWITCH_VERSION,
+                "liveSwitchVersion": LIVE_SWITCH_VERSION,
                 "autoSelectVersion": AUTO_SELECT_VERSION, "serviceRevision": SERVICE_REVISION,
                 "tun": self.status()
             })),
             "up" => self.up(ticket),
             "down" => self.down(),
             "restart" => self.restart(ticket),
-            "recover" => {
-                let child = self
-                    .child
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("Controller state unavailable"))?;
-                if child.is_some() {
-                    bail!("Disconnect the VPN before recovery")
-                };
-                drop(child);
-                self.down()
-            }
+            "recover" => bail!("Only older services can restore legacy DNS settings."),
             "install" => Ok(self.status()),
             "uninstall" => {
                 let _deployment = RuntimeLock::acquire(self.runtime.join("deployment.lock"))?;
@@ -1433,12 +1424,12 @@ impl Controller {
         }
         let mut status = runtime::read_status(&self.runtime)
             .unwrap_or_else(|_| Status::new(ConnectionState::Failed));
-        let recovery_only = status.error.as_deref() == Some(DNS_RECOVERY_PENDING);
+        let recovery_only = status.error.as_deref() == Some(ENGINE_RECOVERY_PENDING);
         let stopping = status.connection_state == ConnectionState::Stopping;
         if runtime::recovery_needed(&self.runtime).unwrap_or(true) || stopping || recovery_only {
             // Keep the child mutex until recovery and its status write finish:
             // a new worker must not start between them. The real recovery also
-            // holds the runtime and system-wide leases before changing DNS.
+            // holds the runtime and system-wide leases before reaping a child.
             let recovered = recover(&self.runtime);
             if recovered.is_ok() && (stopping || recovery_only) {
                 status = Status::new(ConnectionState::Stopped);
@@ -1446,7 +1437,7 @@ impl Controller {
                 status.connection_state = ConnectionState::Failed;
                 status
                     .error
-                    .get_or_insert_with(|| DNS_RECOVERY_PENDING.into());
+                    .get_or_insert_with(|| ENGINE_RECOVERY_PENDING.into());
             }
             status.core_pid = None;
             status.server = None;
@@ -1490,7 +1481,7 @@ pub fn serve_controller(profile: &Path, core: &Path, uid: u32) -> Result<()> {
     let mut status = Status::new(ConnectionState::Stopped);
     if recovery_pending {
         status.connection_state = ConnectionState::Failed;
-        status.error = Some(DNS_RECOVERY_PENDING.into());
+        status.error = Some(ENGINE_RECOVERY_PENDING.into());
     }
     status.save(&runtime)?;
     let socket = controller_socket(&profile, uid);
@@ -1521,7 +1512,7 @@ pub fn serve_controller(profile: &Path, core: &Path, uid: u32) -> Result<()> {
     let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
     // Exactly one background task reaps workers and retries retained journals.
     // A disconnected or temporarily missing network service must not leave the
-    // listener unavailable or require another manual Recover DNS request.
+    // listener unavailable or require a manual cleanup request.
     let maintenance = {
         let controller = Arc::clone(&controller);
         thread::spawn(move || controller.maintain_until_shutdown())
