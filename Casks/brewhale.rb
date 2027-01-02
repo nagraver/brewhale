@@ -1,6 +1,6 @@
 cask "brewhale" do
-  version "0.11.0"
-  sha256 "37a83d0c027561a74e9615db168717bc374d1890c37eac939a3df843d0f282fa"
+  version "0.12.0"
+  sha256 "2017d32053a37949bdf907e024a10c4fc4577068036157dace1d285af8d884b7"
 
   url "https://github.com/nagraver/brewhale/releases/download/v#{version}/Brewhale-#{version}-macos-arm64.zip"
   name "Brewhale"
